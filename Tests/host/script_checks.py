@@ -68,7 +68,7 @@ def build(mutate=None):
                  "Application/GrblComm.cpp", "Application/GrblComm.h",
                  "Application/FramedUart.cpp", "Application/FramedUart.h",
                  "DevCore/Framework/Result.h", "DevCore/Interfaces/IUart.h",
-                 "DevCore/Math/Decimal32.h"]:
+                 "DevCore/Math/Decimal32.h", "Application/Version.h"]:
         text = source(path)
         if path.endswith("GrblComm.h"):
             text = text.replace("private:", "public:")

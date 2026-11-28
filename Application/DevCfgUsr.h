@@ -44,8 +44,9 @@
 // maximum number of pixels in line. But sometimes can be greater than that.
 // For example ILI9488 uses 18 bit color(3 bytes per pixel) and if 16 bit color
 // is used(2 bytes per pixel) in order to prepare data display driver need 1.5
-// times more memory
-#define DISPLAY_MAX_BUF_LEN ((uint32_t)(480 * 1.5))
+// times more memory. With 24 bit color(4 bytes per pixel) no extra memory is
+// needed. The longest line is 480 pixels: it covers display rotation too.
+#define DISPLAY_MAX_BUF_LEN 480u
 
 // Display update modes, at least one have to be defined. Top to Bottom draws
 // the screen line by line (DrawInBufW() of every visual object). Left to Right

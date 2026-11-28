@@ -45,3 +45,7 @@ public:
     return Result::RESULT_OK;
   }
 };
+
+// RebootToBootloader()(AppMain.cpp) on the host: counts the calls and returns
+struct Bootloader { static inline uint32_t reboots = 0; };
+inline void RebootToBootloader() { Bootloader::reboots++; }

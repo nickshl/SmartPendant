@@ -37,6 +37,8 @@
 // ***   Functions   ***********************************************************
 // *****************************************************************************
 
+// Bootloader requested before the reset(RebootToBootloader()), clears request
+bool CheckBootloaderRequest();
 // Detect which crystal can configure clock value
 void DetectCrystalValue();
 // Jump to internal bootloader
@@ -90,8 +92,17 @@ extern "C" void AppMain(void)
 {
   // Detect 25 or 8 MHz crystal is used
   DetectCrystalValue();
-  // Check top edge button state and if it pressed - jump to internal bootloader
-  if(btn_usr.IsLow()) Bootloader();
+  // Bootloader requested by a host before the reset(RebootToBootloader()).
+  // Checked first: it has to be cleared anyway.
+  bool bootloader_request = CheckBootloaderRequest();
+  // LCD_RST starts high(CubeMX), so the display keeps its image through a
+  // reset: the message box of RebootToBootloader() stays during the update.
+  // Any other reset - power up included - holds the display in reset, so it
+  // doesn't show garbage until its driver initializes it.
+  if(!bootloader_request) display_rst.SetLow();
+  // Check top edge button state and if it pressed or bootloader requested from
+  // host - jump to internal bootloader
+  if(bootloader_request || btn_usr.IsLow()) Bootloader();
 
   // Init NVM
   NVM::GetInstance().Init(eep);
@@ -164,6 +175,56 @@ void DetectCrystalValue()
   ConfigurePll(RCC_PLLSOURCE_HSE, pllm);
 }
 
+// Value in RTC backup register 0 to jump to the bootloader after reset. The
+// backup domain keeps it through the reset; it is lost only with the power.
+static constexpr uint32_t BOOTLOADER_REQUEST = 0x424F4F54u; // "BOOT"
+
+// *****************************************************************************
+// ***   RebootToBootloader() function   ***************************************
+// *****************************************************************************
+void RebootToBootloader()
+{
+  // Tell the operator: the box stays on the screen during the update. Visual
+  // objects lock the display lines themselves, so another task can show it.
+  Application::GetInstance().GetMsgBox().Setup("UPDATE", "Waiting for new firmware");
+  Application::GetInstance().GetMsgBox().Show(10000u);
+  // Wait until the display has drawn it: drawing speed depends on the build,
+  // Debug(-O0) is several times slower. The update semaphore is binary: it
+  // can be given again only after the display task took it, and the task takes
+  // the next one only after it finished the frame. So after the third give
+  // the frame with the box is complete. Limited in time in case the display
+  // task doesn't run.
+  uint32_t given = 0u;
+  uint32_t start_ms = RtosTick::GetTimeMs();
+  while((given < 3u) && (RtosTick::GetTimeMs() - start_ms < 500u))
+  {
+    if(DisplayDrv::GetInstance().UpdateDisplay().IsGood()) given++;
+    else RtosTick::DelayMs(1u);
+  }
+
+  // Write access to the backup domain
+  HAL_PWR_EnableBkUpAccess();
+  // Request for AppMain() after the reset
+  RTC->BKP0R = BOOTLOADER_REQUEST;
+  // Reset: Bootloader() starts from the state after reset, like with the button
+  NVIC_SystemReset();
+}
+
+// *****************************************************************************
+// ***   CheckBootloaderRequest() function   ***********************************
+// *****************************************************************************
+bool CheckBootloaderRequest()
+{
+  // Write access to the backup domain
+  HAL_PWR_EnableBkUpAccess();
+  // Requested?
+  bool requested = (RTC->BKP0R == BOOTLOADER_REQUEST);
+  // Next reset boots normally
+  RTC->BKP0R = 0u;
+  // Return result
+  return requested;
+}
+
 // *****************************************************************************
 // ***   Bootloader() function   ***********************************************
 // *****************************************************************************
@@ -175,6 +236,16 @@ void Bootloader()
   // Disable peripherals
   HAL_RCC_DeInit();
   HAL_DeInit();
+  // HAL_DeInit() resets GPIO ports: LCD_RST becomes a floating input and the
+  // display could reset itself. Keep it high with the internal pull-up, so
+  // the display keeps its image during the update. The ROM bootloader doesn't
+  // use PA3 on this chip, so the pull-up stays.
+  __HAL_RCC_GPIOA_CLK_ENABLE();
+  GPIO_InitTypeDef gpio = {0};
+  gpio.Pin = LCD_RST_Pin;
+  gpio.Mode = GPIO_MODE_INPUT;
+  gpio.Pull = GPIO_PULLUP;
+  HAL_GPIO_Init(LCD_RST_GPIO_Port, &gpio);
   // Adjusts the Internal High Speed oscillator (HSI) calibration value after deinitialization
   __HAL_RCC_HSI_CALIBRATIONVALUE_ADJUST(hsi_calibration_value);
   // Disable SysTick timer and reset it to default values

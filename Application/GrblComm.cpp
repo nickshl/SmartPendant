@@ -19,6 +19,7 @@
 // ***   Includes   ************************************************************
 // *****************************************************************************
 #include "GrblComm.h"
+#include "Version.h"
 
 #include <cstring>
 #include <cstdlib>
@@ -38,6 +39,15 @@ const char* const GrblComm::units[MEASUREMENT_SYSTEM_CNT] = {"mm", "inch", "deg"
 const char* const GrblComm::feed_units[MEASUREMENT_SYSTEM_CNT] = {"mm/min", "inches/min", "deg/min"};
 const int32_t GrblComm::scaler[MEASUREMENT_SYSTEM_CNT] = {1000, 10000, 1000}; // 1 um for metric(base unit mm), 1 tenths for imperial(base unit inch), 0.001 degree
 const uint8_t GrblComm::precision[MEASUREMENT_SYSTEM_CNT] = {3u, 4u, 3u}; // 0.000 for metric, 0.0000 for imperial, 0.000 for degrees
+
+// *****************************************************************************
+// ***   Version & bootloader   ************************************************
+// *****************************************************************************
+// Prefix of commands from a host program on a PC. grblHAL never sends it.
+static const char HOST_CMD_PREFIX[] = "[SMARTPENDANT:";
+
+// Reboot to the bootloader(AppMain.cpp), doesn't return
+extern void RebootToBootloader();
 
 // *****************************************************************************
 // ***   Public: Get Instance   ************************************************
@@ -1926,6 +1936,59 @@ void GrblComm::ParseFeedSpeed(char* data)
 }
 
 // *****************************************************************************
+// ***   Private: SendHostAnswer function   ************************************
+// *****************************************************************************
+Result GrblComm::SendHostAnswer(const char* answer)
+{
+  TaskQueueMsg msg;
+  // ID 0: sent regardless who is in control, no response expected
+  msg.id = 0u;
+  snprintf((char*)msg.cmd, NumberOf(msg.cmd), ";$SMARTPENDANT:%s\r", answer);
+  // In order with the commands already queued
+  return SendTaskMessage(&msg, false);
+}
+
+// *****************************************************************************
+// ***   Private: ParseHostCommand function   **********************************
+// *****************************************************************************
+void GrblComm::ParseHostCommand(const char* cmd)
+{
+  // Firmware version, as on the Info tab
+  if(!strcmp(cmd, "VERSION]"))
+  {
+    char answer[32u];
+    snprintf(answer, NumberOf(answer), "VERSION=%d.%03d.%d", VERSION_MAJOR, VERSION_MINOR, VERSION_BUILD);
+    SendHostAnswer(answer);
+  }
+  // Reboot to the bootloader for a firmware update. Only while the controller
+  // is idle or there is no controller at all(the host program that executes
+  // programs is closed for the update).
+  else if(!strcmp(cmd, "BOOTLOADER]"))
+  {
+    if((grbl_state == IDLE) || (grbl_state == UNKNOWN))
+    {
+      // Rebooting, so this task can block. Wait for the transmitter, send the
+      // answer directly(tx_buf: Write() is zero-copy and only this task uses
+      // it), wait until it is sent and reboot. Waits can't hang: a transfer
+      // completes or UsbCdcUart aborts it after its timeout.
+      while(!uart->IsTxComplete()) RtosTick::DelayMs(1u);
+      int32_t len = snprintf((char*)tx_buf, NumberOf(tx_buf), ";$SMARTPENDANT:BOOTLOADER=OK\r");
+      uart->Write(tx_buf, len);
+      while(!uart->IsTxComplete()) RtosTick::DelayMs(1u);
+      RebootToBootloader();
+    }
+    else
+    {
+      SendHostAnswer("BOOTLOADER=BUSY");
+    }
+  }
+  else
+  {
+    ; // Unknown command - ignore it
+  }
+}
+
+// *****************************************************************************
 // ***   Private: NextField function   *****************************************
 // *****************************************************************************
 char* GrblComm::NextField(char* field)
@@ -1960,6 +2023,16 @@ void GrblComm::ParseData(void)
       respond_pending = false;
       grbl_status = Status_OK;
     }
+    return;
+  }
+
+  // Command from a host program on a PC, over any transport. grblHAL can't
+  // send such a line: its messages are "[MSG:...]", "[PRB:..." and so on, a
+  // program comment comes as "[MSG:...]" too. Noise can't make the exact line
+  // either, and a reboot is refused while the controller isn't idle.
+  if(!strncmp(line, HOST_CMD_PREFIX, strlen(HOST_CMD_PREFIX)))
+  {
+    ParseHostCommand(&line[strlen(HOST_CMD_PREFIX)]);
     return;
   }
 

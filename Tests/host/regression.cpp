@@ -7,6 +7,7 @@
 #include "FramedUart.h"
 #include "Little-C.h"
 #include "sender.h"
+#include "Version.h"
 
 struct FakeUart : IUart {
   std::deque<uint8_t> incoming;
@@ -228,6 +229,51 @@ void status_fields_tests() {
   parse("<>");
   parse("<|>");
   std::cout << "Status field tests passed\n";
+}
+
+// Commands from a host program on a PC: "[SMARTPENDANT:...]", USB only
+void host_command_tests() {
+  GrblComm comm;
+  FakeUart raw;
+  setup(comm, raw);
+  auto parse = [&](const std::string& report) { raw.line(report + "\n"); comm.PollSerial(); };
+  // Answer goes out as is, in queue order, nothing waits for "ok"
+  auto answer = [&]() {
+    assert(comm.messages.size() == 1u);
+    dispatch(comm);
+    return std::string(raw.outgoing.back().begin(), raw.outgoing.back().end());
+  };
+  char version[32];
+  snprintf(version, sizeof(version), ";$SMARTPENDANT:VERSION=%d.%03d.%d\r", VERSION_MAJOR, VERSION_MINOR, VERSION_BUILD);
+  // Command text inside a controller message isn't a command
+  parse("[MSG:[SMARTPENDANT:BOOTLOADER]]");
+  parse("[MSG:[SMARTPENDANT:VERSION]]");
+  assert(comm.messages.empty() && Bootloader::reboots == 0u && raw.outgoing.empty());
+  parse("[SMARTPENDANT:VERSION]");
+  assert(answer() == version);
+  assert(!comm.respond_pending);
+  // Unknown and malformed commands are ignored
+  parse("[SMARTPENDANT:FOO]");
+  parse("[SMARTPENDANT:VERSION");
+  parse("[SMARTPENDANT:]");
+  assert(comm.messages.empty());
+  // Bootloader: refused while the controller isn't idle
+  for(GrblComm::state_t st : {GrblComm::RUN, GrblComm::HOLD, GrblComm::JOG, GrblComm::TOOL, GrblComm::ALARM}) {
+    comm.grbl_state = st;
+    parse("[SMARTPENDANT:BOOTLOADER]");
+    assert(answer() == ";$SMARTPENDANT:BOOTLOADER=BUSY\r" && Bootloader::reboots == 0u);
+  }
+  // Idle or no controller: the answer is written directly, then the reboot
+  uint32_t reboots = 0u;
+  for(GrblComm::state_t st : {GrblComm::IDLE, GrblComm::UNKNOWN}) {
+    comm.grbl_state = st;
+    size_t count = raw.outgoing.size();
+    parse("[SMARTPENDANT:BOOTLOADER]");
+    assert(comm.messages.empty() && raw.outgoing.size() == count + 1u);
+    assert(std::string(raw.outgoing.back().begin(), raw.outgoing.back().end()) == ";$SMARTPENDANT:BOOTLOADER=OK\r");
+    assert(Bootloader::reboots == ++reboots);
+  }
+  std::cout << "Host command tests passed\n";
 }
 
 void tool_table_tests() {
@@ -955,4 +1001,4 @@ void decimal_tests() {
   std::cout << "Decimal32 parsing and fixed point tests passed\n";
 }
 
-int main() { comm_tests(); status_after_cmd_tests(); probe_tests(); status_fields_tests(); tool_table_tests(); decimal_tests(); sender_tests(); line_number_tests(); tool_change_tests(); interpreter_tests(); }
+int main() { comm_tests(); status_after_cmd_tests(); probe_tests(); status_fields_tests(); host_command_tests(); tool_table_tests(); decimal_tests(); sender_tests(); line_number_tests(); tool_change_tests(); interpreter_tests(); }

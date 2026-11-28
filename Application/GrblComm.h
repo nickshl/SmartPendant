@@ -1371,6 +1371,19 @@ class GrblComm : public AppTask
     void ParseFeedSpeed(char* data);
 
     // *************************************************************************
+    // ***   Private: SendHostAnswer function   ********************************
+    // *************************************************************************
+    // * Sends ";$SMARTPENDANT:<answer>" to the host. Not a command: the host
+    // * doesn't answer it with "ok".
+    Result SendHostAnswer(const char* answer);
+
+    // *************************************************************************
+    // ***   Private: ParseHostCommand function   ******************************
+    // *************************************************************************
+    // * Command from a host program, the text after "[SMARTPENDANT:".
+    void ParseHostCommand(const char* cmd);
+
+    // *************************************************************************
     // ***   Private: NextField function   *************************************
     // *************************************************************************
     // * Field of a status report: terminates the field at the next '|' and
