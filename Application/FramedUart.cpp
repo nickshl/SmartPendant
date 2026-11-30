@@ -7,6 +7,10 @@
 //  @copyright Copyright (c) 2016-2026, Devtronic & Nicolai Shlapunov
 //             All rights reserved.
 //
+//  @section LICENSE
+//
+//   SPDX-License-Identifier: BSD-3-Clause
+//
 //  @section SUPPORT
 //
 //   Devtronic invests time and resources providing this open source code,

@@ -1,3 +1,22 @@
+//******************************************************************************
+//  @file Little-C.cpp
+//  @author Nicolai Shlapunov
+//
+//  @details Application: Little C interpreter, implementation
+//
+//  @section ORIGIN
+//
+//   Based on the Little C interpreter by Herbert Schildt, published in
+//   "Building Your Own C Interpreter", Dr. Dobb's Journal, August 1989, and
+//   in his books(Osborne/McGraw-Hill). The original code was published
+//   without an open source license, so the parts derived from it are NOT
+//   covered by the BSD-3-Clause license of this project.
+//
+//  @copyright Modifications Copyright (c) 2025, Devtronic & Nicolai Shlapunov
+//             All rights reserved.
+//
+//******************************************************************************
+
 // *****************************************************************************
 // ***   A Little C interpreter   **********************************************
 // *****************************************************************************
@@ -62,7 +81,7 @@ const LittleC::commands LittleC::table[15] =
 
 // Error messages. Static, so it is shared by all instances and can be placed
 // in ROM instead of taking RAM in every object.
-const LittleC::err_msg LittleC::errors[28] =
+const LittleC::err_msg LittleC::errors[30] =
 {
   {SYNTAX,          "Syntax error"},
   {NO_EXP,          "No expression present"},
@@ -91,6 +110,8 @@ const LittleC::err_msg LittleC::errors[28] =
   {TOO_MANY_GVARS,  "Too many global variables"},
   {TOO_DEEP_NESTING,"Nesting is too deep"},
   {EXECUTION_LIMIT, "Script execution limit exceeded"},
+  {MAIN_NOT_FOUND,  "main() not found"},
+  {OUTPUT_ABORTED,  "Output aborted"},
   {END_ERR,         "Error Not Found"}
 };
 
@@ -107,18 +128,8 @@ void LittleC::SetPgmBuffer(char* p_text, int size)
   func_index = 0;
   // Clear global variable index
   gvar_index = 0;
-}
-
-// *****************************************************************************
-// ***   Set output buffer, size and clear current position   ******************
-// *****************************************************************************
-bool LittleC::SetOutputBuf(char* p_obuf, int size)
-{
-  p_output = p_obuf;
-  output_size = (p_obuf == nullptr) ? 0u : size;
-  cur_pos = 0;
-  // Return true if buffer is exist
-  return ((p_output != nullptr) && (size != 0));
+  // Error belongs to the previous program
+  ClearError();
 }
 
 // *****************************************************************************
@@ -131,6 +142,8 @@ bool LittleC::Prescan()
 
   // Restore token budget
   tokens_remaining = TOKEN_BUDGET;
+  // Clear error
+  ClearError();
 
   // If we have pointer to buffer with program
   if(p_buf != nullptr)
@@ -332,6 +345,8 @@ bool LittleC::ResetGlobalVariableValue(int variable_idx)
   bool result = false;
   // Restore token budget
   tokens_remaining = TOKEN_BUDGET;
+  // Clear error
+  ClearError();
 
   // Check if valid variable index passed
   if((variable_idx >= 0) && (variable_idx < gvar_index))
@@ -416,6 +431,8 @@ bool LittleC::Execute()
 
   // Restore token budget
   tokens_remaining = TOKEN_BUDGET;
+  // Clear error
+  ClearError();
 
   // For data returned from main()
   data_type data;
@@ -443,24 +460,33 @@ bool LittleC::Execute()
     prog--; // back up to opening '('
     strncpy(token, "main", sizeof(token));
     result = call(data);  // call main() to start interpreting
-    // Check result If we filled whole buffer
-    if(cur_pos >= output_size - 1)
-    {
-      // Set an error message
-      if(p_output != nullptr) snprintf(p_output, output_size, "Program result doesn't fit into buffer");
-      // And clear result flag
-      result = false;
-    }
-    else
-    {
-      // Null-terminate output buffer (guard against a null buffer, matching
-      // the null checks used on every other p_output access)
-      if(p_output != nullptr) p_output[cur_pos] = '\0';
-    }
   }
   else
   {
-    if(p_output != nullptr) snprintf(p_output, output_size, "main() not found");
+    result = sntx_err(MAIN_NOT_FOUND);
+    // This error has no position in the program
+    error_line_ptr = nullptr;
+  }
+
+  return result;
+}
+
+// *****************************************************************************
+// ***   Output formatted text through the callback   **************************
+// *****************************************************************************
+bool LittleC::Output(const char* fmt, ...)
+{
+  bool result = true;
+
+  // No callback - output is discarded
+  if(output_clbk != nullptr)
+  {
+    va_list args;
+    va_start(args, fmt);
+    result = output_clbk(output_obj, fmt, args);
+    va_end(args);
+    // Host stopped the execution
+    if(!result) result = sntx_err(OUTPUT_ABORTED);
   }
 
   return result;
@@ -1938,67 +1964,43 @@ bool LittleC::atom(data_type& data)
 // *****************************************************************************
 bool LittleC::sntx_err(int error, bool result)
 {
-  // Output error only if result was good(bad result means we already reported an error)
-  if((p_output != nullptr) && (output_size != 0) && result)
+  // Record error only if result was good(bad result means we already reported an error)
+  if(result)
   {
-    int linecount = 0;
-
+    // Message for errors missing from the table
+    error_text = errors[END_ERR].msg;
     // Find error message
-    for(int i = 0; i < (int)(sizeof(errors) / sizeof(errors[0])); i++)
+    for(uint32_t i = 0u; i < sizeof(errors) / sizeof(errors[0]); i++)
     {
       if(errors[i].err == error)
       {
-        error = i;
+        error_text = errors[i].msg;
         break;
       }
     }
-    // Check that input parameter is an actual error
-    if(error > END_ERR) error = END_ERR;
 
-    // Clear current position to output error instead program
-    cur_pos = 0;
-
-    // Display error and line number
-    snprintf(&p_output[cur_pos], output_size - cur_pos, "%s", errors[error].msg);
-    // Move current position to the end
-    while((p_output[cur_pos] != '\0') && (cur_pos < output_size)) cur_pos++;
-
-    // Find line number of error
+    // Find line number of error and start of this line
+    error_line = 1;
+    const char* line_start = p_buf;
     const char* p = p_buf;
-    while((p != prog) && (*p != '\0'))
+    // Stop at the error position or at the end of the program
+    while((p != nullptr) && (p < prog) && (*p != '\0'))
     {
+      // Unix("\n"), Windows("\r\n" - counted at '\n') and Mac("\r") newlines
+      if((*p == '\n') || ((*p == '\r') && (p[1] != '\n')))
+      {
+        error_line++;
+        line_start = p + 1;
+      }
       p++;
-      // Windows or Mac newline
-      if(*p == '\r')
-      {
-        linecount++;
-        if(p == prog) break;
-        // See if this is a Windows or Mac newline
-        if(*(p+1) == '\n') p++;
-      }
-      // Unix newline
-      else if(*p == '\n')
-      {
-        linecount++;
-      }
-      else if(*p == '\0') linecount++;
-      else ; // Do nothing - MISRA rule
     }
-    snprintf(&p_output[cur_pos], output_size - cur_pos, " in line %d\n", linecount);
-    // Move current position to the end
-    while((p_output[cur_pos] != '\0') && (cur_pos < output_size)) cur_pos++;
-
-    const char* temp = p;
-    // Roll back until previous line
-    while((p > p_buf) && (*p != '\n') && (*p != '\r')) p--;
-    // Skip new line symbol we found and any white spaces
-    if((*p == '\n') || (*p == '\r') || iswhite(*p)) p++;
-    // Display offending line. Bound the copy to the output buffer: the
-    // source line length is controlled by the program being interpreted, so
-    // an unchecked copy overflows p_output. Leave one byte for the
-    // terminator.
-    while((p <= temp) && (cur_pos < (output_size - 1))) p_output[cur_pos++] = *p++;
-    p_output[cur_pos] = '\0';
+    // Include character at the error position unless it is end of line or program
+    if((p != nullptr) && (*p != '\n') && (*p != '\r') && (*p != '\0')) p++;
+    // Skip white spaces at the beginning of the line
+    while((line_start < p) && iswhite(*line_start)) line_start++;
+    // Offending line up to the error position
+    error_line_ptr = line_start;
+    error_line_len = p - line_start;
   }
 
   return false;
@@ -2411,15 +2413,7 @@ bool LittleC::call_putch(data_type& ret)
   if(result) result = get_token();
   if(*token != ')') result = sntx_err(PAREN_EXPECTED, result);
 
-  if((p_output != nullptr) && (cur_pos < (output_size - 1)) && result)
-  {
-    p_output[cur_pos] = ret.value;
-    cur_pos++;
-  }
-  else
-  {
-    result = false;
-  }
+  if(result) result = Output("%c", (char)ret.value);
 
   return result;
 }
@@ -2442,16 +2436,10 @@ bool LittleC::call_puts(data_type& ret)
   }
   if(result)
   {
-    // Output the string
-    if(p_output != nullptr)
-    {
-      // Display error and line number
-      snprintf(&p_output[cur_pos], output_size - cur_pos, "%s\n", token);
-      // Move current position to the end
-      while((p_output[cur_pos] != '\0') && (cur_pos < output_size)) cur_pos++;
-    }
+    // Output the string(token is user data, so it must not be used as the format string)
+    result = Output("%s\n", token);
 
-    result = get_token();
+    if(result) result = get_token();
     if(*token != ')') result = sntx_err(PAREN_EXPECTED, result);
   }
 
@@ -2487,7 +2475,7 @@ bool LittleC::call_print(data_type& ret)
     else if(token_type == STRING) // Output a string
     {
       // Print string(token is user data, so it must not be used as the format string)
-      if(p_output != nullptr) snprintf(&p_output[cur_pos], output_size - cur_pos, "%s", token);
+      result = Output("%s", token);
     }
     else // Output result of expression
     {
@@ -2497,7 +2485,7 @@ bool LittleC::call_print(data_type& ret)
       data_type data = {0};
       result = eval_exp(data);
       // Output the result
-      if(result && (p_output != nullptr))
+      if(result)
       {
         switch(data.type)
         {
@@ -2505,15 +2493,15 @@ bool LittleC::call_print(data_type& ret)
             // Void type - just ignore and output nothing
             break;
           case CHAR:
-            snprintf(&p_output[cur_pos], output_size - cur_pos, "%c", (char)data.value);
+            result = Output("%c", (char)data.value);
             break;
           case INT:
-            snprintf(&p_output[cur_pos], output_size - cur_pos, "%d", (int)data.value);
+            result = Output("%d", (int)data.value);
             break;
           case STRING:
             result = get_string_token(data.value);
             // token is user data, so it must not be used as the format string
-            if(result) snprintf(&p_output[cur_pos], output_size - cur_pos, "%s", token);
+            if(result) result = Output("%s", token);
             break;
           default:
             // Any other type - error
@@ -2522,9 +2510,6 @@ bool LittleC::call_print(data_type& ret)
         }
       }
     }
-    // Move current position to the end
-    if(p_output != nullptr) while((p_output[cur_pos] != '\0') && (cur_pos < output_size)) cur_pos++;
-
     if(result) result = get_token();
   }
 
@@ -2540,15 +2525,8 @@ bool LittleC::call_println(data_type& ret)
 {
   bool result = call_print(ret);
 
-  if((p_output != nullptr) && (cur_pos < (output_size - 1)) && result)
-  {
-    p_output[cur_pos++] = '\n'; // add new line character
-    p_output[cur_pos] = '\0';   // and null-terminate string
-  }
-  else
-  {
-    result = false;
-  }
+  // Add new line character
+  if(result) result = Output("\n");
 
   return result;
 }
@@ -2598,30 +2576,23 @@ bool LittleC::call_printfp(data_type& ret)
   }
 
   // Print string
-  if((p_output != nullptr) && result)
+  if(result)
   {
     if(scaler.value == 1)
     {
-      snprintf(&p_output[cur_pos], output_size - cur_pos, "%d", data.value);
+      result = Output("%d", data.value);
     }
     else
     {
-      // Format string. * should be replaced to number
-      char fmt_str[] = "%s%d.%0*d";
-      // Replace * with precision number
-      fmt_str[7u] = 0x30 + precision;
-
       // Find sign: sigh should be handled separately, because it will be lost
       // for values less than scaler.
       bool is_negative = data.value < 0;
       // Remove sign from number
       data.value = abs(data.value);
 
-      // Print string
-      snprintf(&p_output[cur_pos], output_size - cur_pos, fmt_str, is_negative ? "-" : "", data.value / scaler.value, data.value % scaler.value);
+      // Print string: precision is the width of the fractional part
+      result = Output("%s%d.%0*d", is_negative ? "-" : "", data.value / scaler.value, precision, data.value % scaler.value);
     }
-    // Move current position to the end
-    while((p_output[cur_pos] != '\0') && (cur_pos < output_size)) cur_pos++;
   }
 
   // This function return VOID type which allow to use if inside print()

@@ -7,6 +7,10 @@
 //  @copyright Copyright (c) 2025, Devtronic & Nicolai Shlapunov
 //             All rights reserved.
 //
+//  @section LICENSE
+//
+//   SPDX-License-Identifier: BSD-3-Clause
+//
 //  @section SUPPORT
 //
 //   Devtronic invests time and resources providing this open source code,
@@ -23,6 +27,7 @@
 
 #include "fatfs.h"
 #include <cctype> // For tolower()
+#include <cstdio> // For vsnprintf()
 
 // *****************************************************************************
 // ***   Get Instance   ********************************************************
@@ -59,6 +64,9 @@ Result GCodeGeneratorScr::Setup(int32_t y, int32_t height)
   menu.Setup(menu_items, NumberOf(menu_items), 0, y + tabs.GetHeight(), display_drv.GetScreenW(), height - Font_8x12::GetInstance().GetCharH() * 2u - BORDER_W * 2 - tabs.GetHeight());
   // Set number of items in menu
   menu.SetCount(0);
+
+  // Set interpreter output callback
+  interpreter.SetOutput(OutputCallback, this);
 
   // All good
   return Result::RESULT_OK;
@@ -208,17 +216,20 @@ Result GCodeGeneratorScr::ProcessMenuOkCallback(GCodeGeneratorScr* obj_ptr, void
               }
               else
               {
-                // If unsuccessful - display message box with an error. The
-                // buffer stays owned by this screen(error text is in it) and
-                // is released when the message box is dismissed.
+                // If unsuccessful - put error text into the output buffer(the
+                // program in it is incomplete) 
+                ths.FormatError(txt, size);
+                // And display message box with it
                 ths.msg_box.Setup("Error", txt);
                 // Show message box with request
                 ths.msg_box.Show(10000u);
+                // The buffer stays owned by this screen and is released when
+                // the message box is dismissed.
               }
               // Interpreter is done with the output buffer which belongs to
               // program sender from now on: clear the pointer so a later
-              // variable reset(Cancel) or error report can't write into it
-              ths.interpreter.SetOutputBuf(nullptr, 0);
+              // variable reset(Cancel) can't write into it
+              ths.out_buf = nullptr;
             }
             else
             {
@@ -363,13 +374,9 @@ Result GCodeGeneratorScr::ProcessMenuOkCallback(GCodeGeneratorScr* obj_ptr, void
 
           // Set program buffer
           ths.interpreter.SetPgmBuffer(ths.p_text, fsize);
-          // Variable to store allocated size
-          uint32_t size = 0u;
-          // Allocate buffer for the result
-          char *txt = ths.AllocateOutputBuffer(size);
 
-          // Set output buffer and if successful
-          if((txt != nullptr) && loaded)
+          // If file was read completely
+          if(loaded)
           {
             // Prescan program to find all global variables and functions
             if(ths.interpreter.Prescan()) // If prescan successful
@@ -396,15 +403,11 @@ Result GCodeGeneratorScr::ProcessMenuOkCallback(GCodeGeneratorScr* obj_ptr, void
               ths.UpdateMenuStrings();
               ths.menu.Show(100);
               ths.tabs.SetSelectedTab(0u);
-              // We don't need this data pointer - it will allocate again before execution
-              ths.ReleaseOutputPointer();
             }
             else
             {
-              // Copy error message
-              strncpy(ths.change_box_caption_str, txt, NumberOf(change_box_caption_str) - 1u);
-              // Null-terminate it
-              ths.change_box_caption_str[NumberOf(change_box_caption_str) - 1u] = '\0';
+              // Format error message
+              ths.FormatError(ths.change_box_caption_str, NumberOf(change_box_caption_str));
               // Display message box with an error
               ths.msg_box.Setup("Error", ths.change_box_caption_str);
               // Show message box with request
@@ -415,11 +418,10 @@ Result GCodeGeneratorScr::ProcessMenuOkCallback(GCodeGeneratorScr* obj_ptr, void
           }
           else
           {
-            // If read or output buffer allocation failed - release all allocated memory
+            // If read failed - release all allocated memory
             ths.ReleaseProgramPointer();
-            // Display message box with an error: for failed prescan the
-            // interpreter wrote error text into the output buffer
-            ths.msg_box.Setup("Error", loaded ? "Can't allocate buffer\nfor the result.\n" : "Can't read the file!\n");
+            // Display message box with an error
+            ths.msg_box.Setup("Error", "Can't read the file!\n");
             // Show message box with request
             ths.msg_box.Show(10000u);
           }
@@ -705,10 +707,13 @@ char* GCodeGeneratorScr::AllocateOutputBuffer(uint32_t& size)
 {
   // Release previous allocated pointer(if any)
   ReleaseOutputPointer();
-  // Allocate buffer by ProgramSender
+  // Allocate buffer by ProgramSender(it is null-terminated already)
   char *txt = ProgramSender::GetInstance().AllocateDataBuffer(size);
-  // Set output buffer and if successful
-  interpreter.SetOutputBuf(txt, size);
+  // Set it as interpreter output
+  out_buf = txt;
+  out_size = size;
+  out_pos = 0u;
+  out_overflow = false;
   // Return pointer to buffer - may be used to check if allocation is successful
   return txt;
 }
@@ -718,9 +723,8 @@ char* GCodeGeneratorScr::AllocateOutputBuffer(uint32_t& size)
 // *****************************************************************************
 void GCodeGeneratorScr::ReleaseOutputPointer()
 {
-  // Interpreter may still hold the buffer as the output(error text was
-  // written into it) - clear the pointer before the buffer is released
-  interpreter.SetOutputBuf(nullptr, 0);
+  // Clear output pointer before the buffer is released
+  out_buf = nullptr;
   // Release buffer in program sender after message box with an error cleared
   ProgramSender::GetInstance().ReleaseDataPointer();
 }
@@ -941,6 +945,65 @@ bool GCodeGeneratorScr::GetGlobalVariableMaxVal(uint32_t variable_idx, int32_t& 
   }
 
   // Return result
+  return result;
+}
+
+// *****************************************************************************
+// ***   Private: FormatError   ************************************************
+// *****************************************************************************
+void GCodeGeneratorScr::FormatError(char* buf, uint32_t n)
+{
+  const char* error_text = interpreter.GetErrorText();
+  const char* line_ptr = interpreter.GetErrorLinePtr();
+
+  // Output stopped because buffer is full
+  if(out_overflow)
+  {
+    snprintf(buf, n, "Program result doesn't fit into buffer");
+  }
+  else if(error_text == nullptr)
+  {
+    snprintf(buf, n, "Unknown error");
+  }
+  // Error without position in the program
+  else if(line_ptr == nullptr)
+  {
+    snprintf(buf, n, "%s", error_text);
+  }
+  // Error, line number and the line up to the error position
+  else
+  {
+    snprintf(buf, n, "%s in line %d\n%.*s", error_text, interpreter.GetErrorLine(), interpreter.GetErrorLineLen(), line_ptr);
+  }
+}
+
+// *****************************************************************************
+// ***   Private: OutputCallback   *********************************************
+// *****************************************************************************
+bool GCodeGeneratorScr::OutputCallback(void* obj_ptr, const char* fmt, va_list args)
+{
+  GCodeGeneratorScr& ths = *static_cast<GCodeGeneratorScr*>(obj_ptr);
+  bool result = true;
+
+  // No buffer(script loading, variable reset) - output is discarded
+  if(ths.out_buf != nullptr)
+  {
+    // Space left in the buffer, including null-terminator
+    uint32_t space = ths.out_size - ths.out_pos;
+    // Format text into the buffer
+    int len = vsnprintf(&ths.out_buf[ths.out_pos], space, fmt, args);
+    // Text must fit with its null-terminator
+    result = (len >= 0) && ((uint32_t)len < space);
+    if(result)
+    {
+      ths.out_pos += len;
+    }
+    else
+    {
+      ths.out_overflow = true;
+    }
+  }
+
   return result;
 }
 

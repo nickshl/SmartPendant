@@ -1,9 +1,30 @@
+//******************************************************************************
+//  @file Little-C.h
+//  @author Nicolai Shlapunov
+//
+//  @details Application: Little C interpreter, header
+//
+//  @section ORIGIN
+//
+//   Based on the Little C interpreter by Herbert Schildt, published in
+//   "Building Your Own C Interpreter", Dr. Dobb's Journal, August 1989, and
+//   in his books(Osborne/McGraw-Hill). The original code was published
+//   without an open source license, so the parts derived from it are NOT
+//   covered by the BSD-3-Clause license of this project.
+//
+//  @copyright Modifications Copyright (c) 2025, Devtronic & Nicolai Shlapunov
+//             All rights reserved.
+//
+//******************************************************************************
+
 // *****************************************************************************
 // ***   A Little C interpreter   **********************************************
 // *****************************************************************************
 
 // Include for INT32_MAX
 #include <stdint.h>
+// Include for va_list
+#include <stdarg.h>
 
 // Maximum number of functions
 #define NUM_FUNC 100
@@ -26,15 +47,23 @@ class LittleC
 {
   public:
 
+    // Output callback: printf-style format and its arguments, ready to pass to
+    // vsnprintf(). Format is never a text from the script: script strings are
+    // passed as "%s" arguments. One call produces at most one token(80
+    // characters) or one number, so a host that streams output needs a
+    // buffer of about 100 bytes. Returns false to stop the execution(output
+    // buffer is full, write error, etc.) - it ends with "Output aborted" error.
+    typedef bool (*OutputCallback)(void* obj_ptr, const char* fmt, va_list args);
+
     // *************************************************************************
     // ***   Set buffer with program   *****************************************
     // *************************************************************************
     void SetPgmBuffer(char* p_text, int size);
 
     // *************************************************************************
-    // ***   Public: SetOutputBuf   ********************************************
+    // ***   Public: SetOutput   ***********************************************
     // *************************************************************************
-    bool SetOutputBuf(char* p_buf, int size);
+    void SetOutput(OutputCallback clbk, void* obj_ptr) {output_clbk = clbk; output_obj = obj_ptr;}
 
     // *************************************************************************
     // ***   Public: Prescan   *************************************************
@@ -76,6 +105,32 @@ class LittleC
     // *************************************************************************
     bool GetGlobalVariableCommentPtr(int variable_idx, const char*& ptr);
 
+    // *************************************************************************
+    // ***   Public: GetErrorText   ********************************************
+    // *************************************************************************
+    // Error of the last Prescan(), Execute() or ResetGlobalVariableValue() call,
+    // nullptr if there was no error. These calls and SetPgmBuffer() clear it.
+    const char* GetErrorText() {return error_text;}
+
+    // *************************************************************************
+    // ***   Public: GetErrorLine   ********************************************
+    // *************************************************************************
+    // Line of the error, starts from 1
+    int GetErrorLine() {return error_line;}
+
+    // *************************************************************************
+    // ***   Public: GetErrorLinePtr   *****************************************
+    // *************************************************************************
+    // Line of the program with the error up to the error position(not
+    // null-terminated, see GetErrorLineLen()). nullptr if error has no position
+    // in the program.
+    const char* GetErrorLinePtr() {return error_line_ptr;}
+
+    // *************************************************************************
+    // ***   Public: GetErrorLineLen   *****************************************
+    // *************************************************************************
+    int GetErrorLineLen() {return error_line_len;}
+
   private:
     enum tok_types {UNDEFTT, DELIMITER, IDENTIFIER, NUMBER, KEYWORD, TEMP, STRING, BLOCK};
 
@@ -94,17 +149,22 @@ class LittleC
       SYNTAX, UNBAL_PARENS, NO_EXP, NOT_VAR, NOT_STRING, PARAM_ERR, SEMI_EXPECTED, UNBAL_BRACES, FUNC_UNDEF, TYPE_EXPECTED,
       NEST_FUNC, RET_NOCALL, PAREN_EXPECTED, WHILE_EXPECTED, QUOTE_EXPECTED, TOO_MANY_LVARS, DIV_BY_ZERO,
       DUP_VAR, DUP_FUNC, TOO_LONG_TOKEN, BRACE_EXPECTED, COLON_EXPECTED, UNDEFINED_TOKEN,
-      TOO_MANY_FUNCS, TOO_MANY_GVARS, TOO_DEEP_NESTING, EXECUTION_LIMIT, END_ERR
+      TOO_MANY_FUNCS, TOO_MANY_GVARS, TOO_DEEP_NESTING, EXECUTION_LIMIT, MAIN_NOT_FOUND, OUTPUT_ABORTED, END_ERR
     };
 
     const char* prog = nullptr;  // current location in source code
     const char* p_buf = nullptr; // points to start of program buffer
     int p_buf_size = 0;          // size of program buffer, needed to validate calculated indexes
 
-    // Output buffer and size
-    char* p_output = nullptr;
-    int   output_size = 0;
-    int   cur_pos = 0;
+    // Output callback and its object
+    OutputCallback output_clbk = nullptr;
+    void* output_obj = nullptr;
+
+    // Error: message, line, offending line and its length
+    const char* error_text = nullptr;
+    int error_line = 0;
+    const char* error_line_ptr = nullptr;
+    int error_line_len = 0;
 
     // Token
     char token[80];
@@ -170,7 +230,15 @@ class LittleC
     };
 
     // Error messages
-    static const err_msg errors[28];
+    static const err_msg errors[30];
+
+#if defined(__GNUC__)
+    // GCC and Clang check format string against arguments at compile time
+    bool Output(const char* fmt, ...) __attribute__((format(printf, 2, 3)));
+#else
+    bool Output(const char* fmt, ...);
+#endif
+    void ClearError() {error_text = nullptr; error_line = 0; error_line_ptr = nullptr; error_line_len = 0;}
 
     bool interp_block(void);
     int find_func(const char* name);

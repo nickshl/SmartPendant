@@ -1,5 +1,6 @@
 #include <cassert>
 #include <cmath>
+#include <cstdio>
 #include <iostream>
 #include <random>
 #include <string>
@@ -921,18 +922,41 @@ void tool_change_tests() {
   std::cout << "Tool change tests passed\n";
 }
 
+// Interpreter output callback: appends to a std::string. Stops the script when
+// the string reaches the limit, like a full buffer on the pendant.
+struct Output {
+  std::string text;
+  size_t limit = 4096;
+  int calls = 0;
+  static bool Append(void* obj_ptr, const char* fmt, va_list args) {
+    Output& out = *static_cast<Output*>(obj_ptr);
+    char buf[256];
+    int len = vsnprintf(buf, sizeof(buf), fmt, args);
+    out.calls++;
+    if(len < 0 || len >= (int)sizeof(buf) || out.text.size() + len > out.limit) return false;
+    out.text.append(buf, len);
+    return true;
+  }
+};
+
 void interpreter_tests() {
   LittleC interpreter;
-  auto run = [&](const std::string& source, bool expected, const std::string& output) {
-    std::vector<char> program(source.begin(), source.end()); program.push_back(0);
-    std::vector<char> result(4096);
+  Output out;
+  interpreter.SetOutput(Output::Append, &out);
+  std::vector<char> program;
+  auto load = [&](const std::string& source) {
+    program.assign(source.begin(), source.end()); program.push_back(0);
     interpreter.SetPgmBuffer(program.data(), program.size());
-    interpreter.SetOutputBuf(result.data(), result.size());
+    out.text.clear(); out.calls = 0;
+  };
+  auto error = [&]() { return std::string(interpreter.GetErrorText() ? interpreter.GetErrorText() : ""); };
+  auto line = [&]() { return std::string(interpreter.GetErrorLinePtr(), interpreter.GetErrorLineLen()); };
+  auto run = [&](const std::string& source, bool expected, const std::string& output) {
+    load(source);
     assert(interpreter.Prescan());
-    interpreter.SetOutputBuf(result.data(), result.size());
     bool success = interpreter.Execute();
-    if(success != expected || (expected ? std::string(result.data()) != output : std::string(result.data()).find(output) == std::string::npos)) {
-      std::cerr << "Script failed: " << source << "\nActual: " << success << " " << result.data() << '\n';
+    if(success != expected || (expected ? (out.text != output || interpreter.GetErrorText() != nullptr) : error() != output)) {
+      std::cerr << "Script failed: " << source << "\nActual: " << success << " " << out.text << " " << error() << '\n';
       std::abort();
     }
   };
@@ -949,25 +973,52 @@ void interpreter_tests() {
   run("main(){print(42);}", true, "42"); // A failed run must not poison the next one.
   run("int f(){return f();}main(){f();}", false, "Nesting is too deep");
   {
-    std::string source = "int loop=0; int f(){while(loop){} return 1;} int g=f(); main(){print(g);}";
-    std::vector<char> program(source.begin(), source.end()); program.push_back(0);
-    char output[4096] = {};
-    interpreter.SetPgmBuffer(program.data(), program.size());
-    interpreter.SetOutputBuf(output, sizeof(output));
+    load("int loop=0; int f(){while(loop){} return 1;} int g=f(); main(){print(g);}");
     assert(interpreter.Prescan());
     assert(interpreter.SetGlobalVariableValue(0, 1));
     assert(!interpreter.ResetGlobalVariableValue(1));
-    assert(std::string(output).find("Script execution limit exceeded") != std::string::npos);
+    assert(error() == "Script execution limit exceeded");
     assert(interpreter.SetGlobalVariableValue(0, 0));
     assert(interpreter.ResetGlobalVariableValue(1));
+    assert(interpreter.GetErrorText() == nullptr);
     // A runaway global initializer must also stop during prescan.
     program[9] = '1'; // Change the source initializer loop=0 to loop=1.
     interpreter.SetPgmBuffer(program.data(), program.size());
-    interpreter.SetOutputBuf(output, sizeof(output));
     assert(!interpreter.Prescan());
-    assert(std::string(output).find("Script execution limit exceeded") != std::string::npos);
+    assert(error() == "Script execution limit exceeded");
   }
   std::cout << "Interpreter control-flow and execution-budget tests passed\n";
+
+  // Script text is never a format string
+  run("main(){print(\"100%d %s %n\");puts(\"a%%b\");putch(37);}", true, "100%d %s %na%%b\n%");
+  // Every output function and argument type
+  run("main(){char c=65;print(\"G1 X\",12,\" \",c);println();println(-3);putch(66);}", true, "G1 X12 A\n-3\nB");
+  run("main(){printfp(-1234,1000);print(\" \");printfp(5,100);print(\" \");printfp(-5,100);print(\" \");printfp(7,1);}", true, "-1.234 0.05 -0.05 7");
+  run("main(){printfp(1,30);}", false, "Parameter error");
+  // Host stops the output: execution stops at once with its own error
+  out.limit = 4;
+  run("main(){print(\"abc\");print(\"de\");print(\"f\");}", false, "Output aborted");
+  assert(out.text == "abc" && out.calls == 2);
+  out.limit = 4096;
+  // No callback: output is discarded, the script still runs
+  interpreter.SetOutput(nullptr, nullptr);
+  run("main(){print(1/1);}", true, "");
+  run("main(){print(1/0);}", false, "Division by zero");
+  interpreter.SetOutput(Output::Append, &out);
+  // Errors: line starts from 1, any newline style, the line is shown up to the error
+  for(const char* nl : {"\n", "\r\n", "\r"}) {
+    std::string n = nl;
+    run("main()" + n + "{" + n + "  print(1/0);" + n + "}" + n, false, "Division by zero");
+    assert(interpreter.GetErrorLine() == 3 && line() == "print(1/0);");
+    load("main()" + n + "{" + n + "  print(1)" + n);
+    assert(!interpreter.Prescan() && error() == "Unbalanced braces" && interpreter.GetErrorLine() == 4 && line() == "");
+  }
+  run("main(){print(1/0);}", false, "Division by zero");
+  assert(interpreter.GetErrorLine() == 1 && line() == "main(){print(1/0);");
+  // No main(): error has no position
+  run("int x = 5;", false, "main() not found");
+  assert(interpreter.GetErrorLinePtr() == nullptr);
+  std::cout << "Interpreter output callback and error reporting tests passed\n";
 }
 // What GrblComm relies on in Decimal32: FromString() tells how many characters
 // the number took, ToFixedPoint() gives exact counts.

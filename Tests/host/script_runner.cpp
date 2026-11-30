@@ -2,7 +2,8 @@
 // generated G-code or the parameter menu. Everything the script touches is the
 // real firmware code: the interpreter, GrblComm(positions arrive as a status
 // report and go through the real parser) and the menu comment parser of
-// GCodeGeneratorScr. Used by script_checks.py, see README.md.
+// GCodeGeneratorScr, and its output callback and error message. Used by
+// script_checks.py, see README.md.
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -123,8 +124,9 @@ int main(int argc, char** argv) {
   GCodeGeneratorScr gen;
   LittleC& interpreter = gen.interpreter;
   interpreter.SetPgmBuffer(source.data(), source.size());
-  interpreter.SetOutputBuf(output.data(), output.size());
-  if(!interpreter.Prescan()) { std::cerr << output.data() << "\n"; return 3; }
+  // Like on the pendant: Setup() sets the callback, there is no output buffer during prescan
+  interpreter.SetOutput(GCodeGeneratorScr::OutputCallback, &gen);
+  if(!interpreter.Prescan()) { gen.FormatError(output.data(), output.size()); std::cerr << output.data() << "\n"; return 3; }
 
   int cnt = interpreter.GetGlobalVariablesCnt();
   for(auto& s : sets) {
@@ -141,9 +143,14 @@ int main(int argc, char** argv) {
   // prescanned again: what it did to its global variables stays.
   if(generate < 0) generate = menu ? 0 : 1;
   for(int n = 0; n < generate; n++) {
-    interpreter.SetOutputBuf(output.data(), output.size());
-    if(!interpreter.Execute()) { std::cerr << output.data() << "\n"; return 3; }
-    interpreter.SetOutputBuf(nullptr, 0);
+    // What AllocateOutputBuffer() does with the buffer ProgramSender gives
+    output[0] = '\0';
+    gen.out_buf = output.data();
+    gen.out_size = output.size();
+    gen.out_pos = 0u;
+    gen.out_overflow = false;
+    if(!interpreter.Execute()) { gen.FormatError(output.data(), output.size()); std::cerr << output.data() << "\n"; return 3; }
+    gen.out_buf = nullptr;
   }
 
   if(menu) {

@@ -4,8 +4,12 @@
 //
 //  @details Application: Tetris Application Class, header
 //
-//  @copyright Copyright (c) 2017, Devtronic & Nicolai implementation
+//  @copyright Copyright (c) 2017, Devtronic & Nicolai Shlapunov
 //             All rights reserved.
+//
+//  @section LICENSE
+//
+//   SPDX-License-Identifier: BSD-3-Clause
 //
 //  @section SUPPORT
 //

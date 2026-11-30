@@ -1,11 +1,18 @@
 //******************************************************************************
-//  @file DevCfg.h
+//  @file DevCfgUsr.h
 //  @author Nicolai Shlapunov
 //
 //  @details DevCore: Config file, header
 //
 //  This file contains user configuration for DevCore library.
 //  It will be included in DefCfg.h file
+//
+//  @copyright Copyright (c) 2023, Devtronic & Nicolai Shlapunov
+//             All rights reserved.
+//
+//  @section LICENSE
+//
+//   SPDX-License-Identifier: BSD-3-Clause
 //
 //******************************************************************************
 

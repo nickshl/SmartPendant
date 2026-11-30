@@ -7,6 +7,10 @@
 //  @copyright Copyright (c) 2025, Devtronic & Nicolai Shlapunov
 //             All rights reserved.
 //
+//  @section LICENSE
+//
+//   SPDX-License-Identifier: BSD-3-Clause
+//
 //  @section SUPPORT
 //
 //   Devtronic invests time and resources providing this open source code,
@@ -80,6 +84,15 @@ class GCodeGeneratorScr : public IScreen
 
     // Interpreter for C-like language to generate G-Code
     LittleC interpreter;
+
+    // Interpreter output buffer: nullptr when there is no buffer(output is discarded)
+    char* out_buf = nullptr;
+    // Output buffer size
+    uint32_t out_size = 0u;
+    // Current position in output buffer
+    uint32_t out_pos = 0u;
+    // Output didn't fit into buffer
+    bool out_overflow = false;
 
     // Pages
     Tabs tabs;
@@ -196,6 +209,16 @@ class GCodeGeneratorScr : public IScreen
     // ***   Private: GetGlobalVariableMaxVal   ********************************
     // *************************************************************************
     bool GetGlobalVariableMaxVal(uint32_t variable_idx, int32_t& max);
+
+    // *************************************************************************
+    // ***   Private: FormatError   ********************************************
+    // *************************************************************************
+    void FormatError(char* buf, uint32_t n);
+
+    // *************************************************************************
+    // ***   Private: OutputCallback   *****************************************
+    // *************************************************************************
+    static bool OutputCallback(void* obj_ptr, const char* fmt, va_list args);
 
     // *************************************************************************
     // ***   Private constructor   *********************************************

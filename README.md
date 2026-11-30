@@ -172,6 +172,16 @@ This error appears because STM32 bootloader uses internal RC oscillator to measu
 
 Starting from version **0.027.0** if firmware detects that top edge (MPG or KEY on BlackPill) button is pressed, it calibrates internal RC oscillator and makes jump to bootloader, which should mitigate problem described above.
 
+# License
+
+SmartPendant firmware is free software under the **BSD-3-Clause license** - see [LICENSE](LICENSE). The same license covers the [DevCore](https://github.com/nickshl/DevCore) framework it is built on. Third-party components keep their own licenses, included in their folders:
+- STM32 HAL drivers and CMSIS (STMicroelectronics) - BSD-3-Clause
+- STM32 USB Device Library (STMicroelectronics) - ST SLA0044
+- FreeRTOS - MIT
+- FatFs (ChaN) - FatFs license (BSD-style)
+
+The script interpreter (`Application/Little-C.cpp`, `Little-C.h`) is based on the Little C interpreter by Herbert Schildt ("Building Your Own C Interpreter", Dr. Dobb's Journal, August 1989; Osborne/McGraw-Hill books). The original code was published without an open source license, so the parts derived from it are not covered by the BSD-3-Clause license.
+
 # Thanks
 
 Many thanks to Terje who made this project possible by adding another datastream to grblHAL.

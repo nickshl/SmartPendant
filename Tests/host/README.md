@@ -494,7 +494,12 @@ host format warnings are suppressed. The paths the scripts use(`printfp()`,
 menu values) print correctly on a 64-bit host and are covered by
 `script_checks.py`; the rest is not tested. The output buffer on the pendant is
 the largest free heap block, on the host it is 1 MB: a program that fits here
-may still be too big for the device.
+may still be too big for the device. `script_runner` writes through the
+pendant's own output callback and error message code(extracted from
+`GCodeGeneratorScr.cpp` with the menu parser), `scripts.cpp` and
+`regression.cpp` through callbacks of their own. `scripts.cpp` also builds
+against a `BASELINE_REF` interpreter that still has the old output buffer
+(`SetOutputBuf()`).
 
 `script_checks.py` checks each parameter over a range with the others at a
 few values, not every combination, and it knows the eight bundled scripts:
