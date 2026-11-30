@@ -20,6 +20,9 @@
 // *****************************************************************************
 #include "Application.h"
 
+// Restart to bootloader with message(AppMain.cpp)
+extern void RebootToBootloader();
+
 // *****************************************************************************
 // ***   Public: Get Instance   ************************************************
 // *****************************************************************************
@@ -126,6 +129,23 @@ Result Application::Setup()
     }
     // Show message box
     msg_box.Show(10000u);
+  }
+  else if(watchdog_reset)
+  {
+    // Watchdog restarted the pendant after a crash
+    msg_box.Setup("CRASH", "The pendant was restarted\nafter a crash.\n\nPlease open an Issue on\nGitHub: nickshl/SmartPendant");
+    msg_box.Show(10000u);
+  }
+
+  // Firmware update requested by the top button. The message needs the
+  // display task running, but no task runs its loop until all tasks finished
+  // Setup(). So the request goes to own queue: it is processed when IntLoop()
+  // starts.
+  if(update_request)
+  {
+    TaskQueueMsg msg;
+    msg.type = TASK_UPDATE_MSG;
+    SendTaskMessage(&msg);
   }
 
   // Auto control request, if enabled
@@ -239,6 +259,11 @@ Result Application::ProcessMessage()
     case TASK_CALLBACK_MSG:
       // Result ok
       result = Result::RESULT_OK;
+      break;
+
+    case TASK_UPDATE_MSG:
+      // Show the update message and restart to bootloader. Doesn't return.
+      RebootToBootloader();
       break;
 
     default:

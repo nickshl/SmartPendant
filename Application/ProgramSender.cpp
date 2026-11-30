@@ -1301,9 +1301,6 @@ Result ProgramSender::ProcessCallback(const void* ptr)
   // Process Reset button
   else if((ptr == &middle_btn) && (middle_btn.IsActive()))
   {
-    // Stop timer to prevent queue overflow since SD card operations can take some time.
-    AppTask::GetCurrent()->StopTimer();
-
     // Clear text box
     text_box.SetText(nullptr);
     // We may have file open - close it
@@ -1357,9 +1354,6 @@ Result ProgramSender::ProcessCallback(const void* ptr)
     {
       str[i][0] = '\0';
     }
-
-    // Restart timer
-    AppTask::GetCurrent()->StartTimer();
 
     // Hide text box before open menu
     text_box.Hide();

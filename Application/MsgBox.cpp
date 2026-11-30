@@ -40,7 +40,8 @@ Result MsgBox::Setup(const char* title, const char* text, uint8_t title_scale)
 
   // MsgBox text
   msg_box_text.SetParams(text, 0, 0, COLOR_WHITE, Font_10x18::GetInstance());
-  msg_box_text.Move(BORDER_W * 2, msg_box_caption.GetEndY() + BORDER_W * 2, false);
+  // Centered as a block, like the caption: lines stay left aligned
+  msg_box_text.Move((width - msg_box_text.GetWidth()) / 2, msg_box_caption.GetEndY() + BORDER_W * 2, false);
   msg_box_text.SetList(list);
   msg_box_text.Show(1u);
 

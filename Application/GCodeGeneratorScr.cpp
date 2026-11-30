@@ -188,8 +188,6 @@ Result GCodeGeneratorScr::ProcessMenuOkCallback(GCodeGeneratorScr* obj_ptr, void
                 // Save result if it is enabled in settings
                 if(NVM::GetInstance().GetValue(NVM::SAVE_SCRIPT_RESULT))
                 {
-                  // Stop timer to prevent queue overflow since SD card operations can take some time.
-                  AppTask::GetCurrent()->StopTimer();
                   // File write count
                   UINT wbytes;
                   // Mount SD
@@ -204,8 +202,6 @@ Result GCodeGeneratorScr::ProcessMenuOkCallback(GCodeGeneratorScr* obj_ptr, void
                     // Close file even if the write failed to avoid leaking the file handle
                     f_close(&SDFile);
                   }
-                  // Restart timer
-                  AppTask::GetCurrent()->StartTimer();
                 }
                 // Switch to the Program Sender screen if successful
                 Application::GetInstance().ChangeScreen(ProgramSender::GetInstance());
@@ -508,9 +504,6 @@ Result GCodeGeneratorScr::ProcessCallback(const void* ptr)
     // If "Scripts" tab is selected
     if(tabs.GetSelectedTab() == 1u)
     {
-      // Stop timer to prevent queue overflow since SD card operations can take some time.
-      AppTask::GetCurrent()->StopTimer();
-
       // Reinit SD card
       BSP_SD_Init();
 
@@ -558,9 +551,6 @@ Result GCodeGeneratorScr::ProcessCallback(const void* ptr)
       {
         str[i][0] = '\0';
       }
-
-      // Restart timer
-      AppTask::GetCurrent()->StartTimer();
 
       // Set menu items count
       menu.SetCount(idx);

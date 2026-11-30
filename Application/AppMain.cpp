@@ -32,6 +32,7 @@
 
 // Hardware
 #include "tim.h"
+#include "iwdg.h"
 
 // *****************************************************************************
 // ***   Functions   ***********************************************************
@@ -39,6 +40,8 @@
 
 // Bootloader requested before the reset(RebootToBootloader()), clears request
 bool CheckBootloaderRequest();
+// Bootloader request for AppMain() after the next reset
+void WriteBootloaderRequest();
 // Detect which crystal can configure clock value
 void DetectCrystalValue();
 // Jump to internal bootloader
@@ -69,6 +72,9 @@ static StHalGpio buzzer_pin(BUZZER_GPIO_Port, BUZZER_Pin, IGpio::OUTPUT);
 static StHalSpi spi1(hspi1);
 static StHalIicThreadSafe iic1(hi2c1);
 static StHalUart uart(huart1);
+// Watchdog: started in Release only(WATCHDOG_RELAXED), reset cause is read in
+// any build
+static StHalIwdg wdt(hiwdg, MX_IWDG_Init);
 // Display & touch
 static ILI9488 display(480, 320, spi1, display_cs, display_dc, &display_rst);
 static FT6236 touch(iic1, ITouchscreen::ROTATION_LEFT, 320u, 480u);
@@ -92,7 +98,12 @@ extern "C" void AppMain(void)
 {
   // Detect 25 or 8 MHz crystal is used
   DetectCrystalValue();
-  // Bootloader requested by a host before the reset(RebootToBootloader()).
+  // Reset caused by the watchdog. Flags are cleared, so the next reset shows
+  // its own cause.
+  bool watchdog_reset = wdt.IsResetCause();
+  __HAL_RCC_CLEAR_RESET_FLAGS();
+  // Bootloader requested before the reset: by a host(RebootToBootloader()),
+  // or by the top button and the pendant crashed before it showed the message.
   // Checked first: it has to be cleared anyway.
   bool bootloader_request = CheckBootloaderRequest();
   // LCD_RST starts high(CubeMX), so the display keeps its image through a
@@ -100,9 +111,20 @@ extern "C" void AppMain(void)
   // Any other reset - power up included - holds the display in reset, so it
   // doesn't show garbage until its driver initializes it.
   if(!bootloader_request) display_rst.SetLow();
-  // Check top edge button state and if it pressed or bootloader requested from
-  // host - jump to internal bootloader
-  if(bootloader_request || btn_usr.IsLow()) Bootloader();
+  // Bootloader requested - jump to internal bootloader
+  if(bootloader_request) Bootloader();
+  // Top edge button: firmware update. The pendant boots normally, shows the
+  // message and restarts to bootloader. Not read after a watchdog reset: the
+  // button can be pressed while the pendant is in use.
+  bool update_request = (watchdog_reset == false) && btn_usr.IsLow();
+  // Request is written right away: if the pendant crashes before the message,
+  // the watchdog reset goes to bootloader
+  if(update_request) WriteBootloaderRequest();
+
+#if defined(WATCHDOG_RELAXED) || defined(WATCHDOG_STRICT)
+  // Init watchdog: it is started by its timer when the scheduler runs
+  WatchdogTask::GetInstance().InitTask(wdt);
+#endif
 
   // Init NVM
   NVM::GetInstance().Init(eep);
@@ -112,8 +134,8 @@ extern "C" void AppMain(void)
   SoundDrv::GetInstance().InitTask(buzzer_pwm);
   // Init input task
   InputDrv::GetInstance().InitTask(htim2, TIM_CHANNEL_1);
-  // Check Startup conditions
-  if(btn_lu.IsLow())
+  // Check Startup conditions. Update needs the application for the message.
+  if(btn_lu.IsLow() && (update_request == false))
   {
     // If left up button pressed - run Tetris
     Tetris::GetInstance().InitTask();
@@ -140,6 +162,8 @@ extern "C" void AppMain(void)
     framed_transport_in_use = (transport == NVM::TRANSPORT_FRAMED);
     // Init GRBL Communication task with appropriate uart handle
     GrblComm::GetInstance().InitTask((usb_uart != nullptr) ? (IUart&)*usb_uart : framed_transport_in_use ? (IUart&)framed_uart : (IUart&)uart);
+    // Messages to show when application starts
+    Application::GetInstance().SetStartupRequests(update_request, watchdog_reset);
     // Init Application Task
     Application::GetInstance().InitTask();
   }
@@ -186,7 +210,16 @@ void RebootToBootloader()
 {
   // Tell the operator: the box stays on the screen during the update. Visual
   // objects lock the display lines themselves, so another task can show it.
+  // Black screen behind the box: the pendant can't be used anymore. On the
+  // stack: this function never returns, so it stays valid until the reset.
+  Box black;
+  black.SetParams(0, 0, DisplayDrv::GetInstance().GetScreenW(), DisplayDrv::GetInstance().GetScreenH(), COLOR_BLACK, true);
+  black.Show(9999u);
+  // Update message
   Application::GetInstance().GetMsgBox().Setup("UPDATE", "Waiting for new firmware");
+  // No buttons: nothing to continue or cancel
+  Application::GetInstance().GetMsgBox().SetModal(true);
+  // Show message
   Application::GetInstance().GetMsgBox().Show(10000u);
   // Wait until the display has drawn it: drawing speed depends on the build,
   // Debug(-O0) is several times slower. The update semaphore is binary: it
@@ -202,12 +235,21 @@ void RebootToBootloader()
     else RtosTick::DelayMs(1u);
   }
 
-  // Write access to the backup domain
-  HAL_PWR_EnableBkUpAccess();
   // Request for AppMain() after the reset
-  RTC->BKP0R = BOOTLOADER_REQUEST;
+  WriteBootloaderRequest();
   // Reset: Bootloader() starts from the state after reset, like with the button
   NVIC_SystemReset();
+}
+
+// *****************************************************************************
+// ***   WriteBootloaderRequest() function   ***********************************
+// *****************************************************************************
+void WriteBootloaderRequest()
+{
+  // Write access to the backup domain
+  HAL_PWR_EnableBkUpAccess();
+  // Request for AppMain() after the next reset
+  RTC->BKP0R = BOOTLOADER_REQUEST;
 }
 
 // *****************************************************************************

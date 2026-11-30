@@ -132,6 +132,17 @@ class Application : public AppTask
     MsgBox& GetMsgBox() {return msg_box;}
 
     // *************************************************************************
+    // ***   Public: SetStartupRequests function   *****************************
+    // *************************************************************************
+    // Called by AppMain() before InitTask(). update - top button: show update
+    // message and restart to bootloader. watchdog_reset - show crash message.
+    void SetStartupRequests(bool update, bool watchdog)
+    {
+      update_request = update;
+      watchdog_reset = watchdog;
+    }
+
+    // *************************************************************************
     // ***   Public: GetChangeValueBox function   ******************************
     // *************************************************************************
     ChangeValueBox& GetChangeValueBox() {return change_value_box;}
@@ -189,6 +200,11 @@ class Application : public AppTask
   private:
     // Timer period
     static const uint32_t TASK_TIMER_PERIOD_MS = 20u;
+
+    // Firmware update requested by the top button at startup
+    bool update_request = false;
+    // Pendant was restarted by the watchdog
+    bool watchdog_reset = false;
     // Border width
     static constexpr uint8_t BORDER_W = 4u;
 
@@ -245,7 +261,8 @@ class Application : public AppTask
     // Task queue message types
     enum TaskQueueMsgType
     {
-       TASK_CALLBACK_MSG
+       TASK_CALLBACK_MSG,
+       TASK_UPDATE_MSG    // Firmware update requested by the top button
     };
 
     // Task queue message struct

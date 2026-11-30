@@ -156,7 +156,7 @@ Firmware HEX and BIN files of every version are attached to [Releases](https://g
 To load new firmware [STM32CubeProgrammer](https://www.st.com/en/development-tools/stm32cubeprog.html) is used:
 1) If your device programmed with version **0.027.0** or later, hold top edge (MPG) button. Otherwise (not programmed, update failure, older version) hold BOOT0 button on the back instead.
 2) Connect SmartPendant to PC using USB-C cable (it should be powered only from the USB!) or hit reset button on the back if it already connected and powered.
-3) Couple seconds later release MPG or BOOT0 button.
+3) Couple seconds later release MPG or BOOT0 button. Starting from version **0.046.1** the pendant with MPG button held starts normally, shows "UPDATE - Waiting for new firmware" on a black screen and restarts into bootloader - the button can be released as soon as the message appears. The message stays on the screen until new firmware is loaded.
 4) Open STM32CubeProgrammer. In top right corner choose "USB" from drop down list.
 5) If field "Port" in "USB Configuration" show "No DFU detected" click update button near it.
 6) Click "Connect" button - STM32CubeProgrammer should establish connection and show current device memory content.
@@ -165,6 +165,8 @@ To load new firmware [STM32CubeProgrammer](https://www.st.com/en/development-too
 
 **Note:** If during update you get an error, you may try to use a different cable, another PC, connect device to the PC via USB hub (that usually helps for some reason) or slightly heat up STM32F411 MCU with a hair dryer.
 This error appears because STM32 bootloader uses internal RC oscillator to measure crystal oscillator frequency. According to Application Note AN2606, external crystal oscillator can be in range 4...26 MHz with 1 MHz step. However higher frequencies have lower error margin which in some cases can cause incorrect frequency detection and errors during bootload process.
+
+**Crash message:** starting from version **0.046.1** the firmware restarts the pendant if it crashes (a hardware watchdog) and shows the "CRASH" message after the restart. Please open an [Issue](https://github.com/nickshl/SmartPendant/issues) and describe what the pendant was doing, so it can be fixed.
 
 **Not relevant anymore:** if flashing is successful, but firmware isn't work, check STM32CubeProgrammer log. If it says "sector 0000 does not exist" erasing operation wasn't successful and new firmware "merged"(write operation can only flip bits from 1 to 0) with old one. To fix this issue, press "eraser" button in bottom right corner and click "Ok" button in pop up window. After erasing is finished "Device memory" should show only FFFFFFFF. Flash new firmware after that. 
 
