@@ -2,304 +2,986 @@
 //  @file Little-C.cpp
 //  @author Nicolai Shlapunov
 //
-//  @details Application: Little C interpreter, implementation
+//  @details LittleC: compiler of a small subset of C to bytecode and the
+//           virtual machine that runs it, implementation. Named in tribute to
+//           Herbert Schildt's Little C.
 //
-//  @section ORIGIN
-//
-//   Based on the Little C interpreter by Herbert Schildt, published in
-//   "Building Your Own C Interpreter", Dr. Dobb's Journal, August 1989, and
-//   in his books(Osborne/McGraw-Hill). The original code was published
-//   without an open source license, so the parts derived from it are NOT
-//   covered by the BSD-3-Clause license of this project.
-//
-//  @copyright Modifications Copyright (c) 2025, Devtronic & Nicolai Shlapunov
+//  @copyright Copyright (c) 2026, Devtronic & Nicolai Shlapunov
 //             All rights reserved.
+//
+//  @section LICENSE
+//
+//   SPDX-License-Identifier: BSD-3-Clause
+//
+//  @section SUPPORT
+//
+//   Devtronic invests time and resources providing this open source code,
+//   please support Devtronic and open-source hardware/software by
+//   donations and/or purchasing products from Devtronic.
 //
 //******************************************************************************
 
+// How it works
+// ------------
+// CalculateRequiredSize() compiles the program without writing anything: it
+// finds syntax errors and counts the bytecode, the globals, the functions and
+// the stack. Every instruction has the same size whatever a name turns out to
+// be(a local or a global, a user or a host function, int or char), so the
+// count doesn't need to know what names mean. Compile() compiles again into the host's
+// buffer: it first records every function's signature(so functions can be
+// called before their definition), then resolves names and reports the
+// errors that need them. The stack area of the buffer holds the table of
+// locals while compiling: the stack isn't used until the code runs.
+//
+// The virtual machine works on 4-byte value slots. A frame is: parameters,
+// return address, caller's frame, locals, then expression temporaries. Its
+// size is known at compile time and kept in the function table: a call checks
+// that the frame fits the stack, nothing inside the frame needs a check. A
+// program without recursion can't use more than the sum of all frames, and
+// that is its stack. A program that may recurse gets LITTLEC_RECURSION_FRAMES
+// frames of its largest function more; deeper recursion is stopped.
+//
+// A runtime error keeps the address of the failing instruction and compiles
+// the program once more without writing anything, until the bytecode position
+// reaches that address: the tokenizer is then at the position in the text.
+
 // *****************************************************************************
-// ***   A Little C interpreter   **********************************************
+// ***   Includes   ************************************************************
 // *****************************************************************************
-
-#include <stdio.h>
-#include <math.h>
-#include <ctype.h>
-#include <stdlib.h>
-#include <string.h>
-
-#include "GrblComm.h" // For internal functions
-
 #include "Little-C.h"
 
-const LittleC::intern_func_type LittleC::intern_func[] =
+#include <stdio.h>
+#include <string.h>
+
+// *****************************************************************************
+// ***   Checks   **************************************************************
+// *****************************************************************************
+static_assert(sizeof(int) == 4u, "LittleC needs 32 bit int");
+
+// *****************************************************************************
+// ***   Constants   ***********************************************************
+// *****************************************************************************
+
+// Address that marks "no address": end of a jump chain, no default label
+static const uint32_t NO_ADDR = (uint32_t)(LITTLEC_ADDR_TYPE)(~(LITTLEC_ADDR_TYPE)0u);
+// Position that marks "no position" for errors
+static const uint32_t NO_POS = 0xFFFFFFFFu;
+// Instructions of a run without a limit before it checks again
+static const uint32_t NO_LIMIT = 0xFFFFFFFFu;
+// Slots of the frame header: return address and caller's frame
+static const uint32_t FRAME_HEADER = 2u;
+// Largest slot or index an 8 bit operand holds
+static const uint32_t MAX_INDEX = 255u;
+// Largest number of parameters(bit mask of char parameters)
+static const uint32_t MAX_PARAMS = 32u;
+
+// Compiler passes
+enum Pass : uint8_t
 {
-  "putch", &LittleC::call_putch,
-  "puts", &LittleC::call_puts,
-  "print", &LittleC::call_print,
-  "println", &LittleC::call_println,
-  "printfp", &LittleC::call_printfp,
-  "abs", &LittleC::call_abs,
-  "sqrt", &LittleC::call_sqrt,
-
-  // SmartPendant Specific functions
-  "GetAxisPosX", &LittleC::call_getaxisposx,
-  "GetAxisPosY", &LittleC::call_getaxisposy,
-  "GetAxisPosZ", &LittleC::call_getaxisposz,
-  "GetMetricAxisPosX", &LittleC::call_getmetricaxisposx,
-  "GetMetricAxisPosY", &LittleC::call_getmetricaxisposy,
-  "GetMetricAxisPosZ", &LittleC::call_getmetricaxisposz,
-  "GetImperialAxisPosX", &LittleC::call_getimperialaxisposx,
-  "GetImperialAxisPosY", &LittleC::call_getimperialaxisposy,
-  "GetImperialAxisPosZ", &LittleC::call_getimperialaxisposz,
-  "IsLatheDiameterMode", &LittleC::call_islathediametermode,
-
-  // null terminate the list
-  "", 0
+  PASS_PRESCAN, // count, write nothing
+  PASS_COMPILE, // write into the buffer
+  PASS_LOCATE   // write nothing, stop at a bytecode address
 };
 
-// Keyword lookup table. Static, so it is shared by all instances and can be
-// placed in ROM instead of taking RAM in every object.
-const LittleC::commands LittleC::table[15] =
+// Tokens
+enum Token : uint8_t
 {
-  // Commands must be entered lower case in this table.
-  {"void", VOID},
-  {"char", CHAR},
-  {"int", INT},
-  {"if", IF},
-  {"else", ELSE},
-  {"for", FOR},
-  {"do", DO},
-  {"while", WHILE},
-  {"switch", SWITCH},
-  {"case", CASE},
-  {"default", DEFAULT},
-  {"return", RETURN},
-  {"continue", CONTINUE},
-  {"break", BREAK},
-  {"", END}  // mark end of table
+  TK_END,
+  TK_NUMBER,
+  TK_CHARCONST,
+  TK_STRING,
+  TK_IDENT,
+  // Keywords
+  TK_VOID,
+  TK_CHAR,
+  TK_INT,
+  TK_IF,
+  TK_ELSE,
+  TK_FOR,
+  TK_DO,
+  TK_WHILE,
+  TK_SWITCH,
+  TK_CASE,
+  TK_DEFAULT,
+  TK_RETURN,
+  TK_CONTINUE,
+  TK_BREAK,
+  // Binary operators, in the order of the operator table
+  TK_COMMA,
+  TK_ASSIGN,
+  TK_ADD_ASSIGN,
+  TK_SUB_ASSIGN,
+  TK_MUL_ASSIGN,
+  TK_DIV_ASSIGN,
+  TK_MOD_ASSIGN,
+  TK_QUESTION,
+  TK_OR,
+  TK_AND,
+  TK_EQ,
+  TK_NE,
+  TK_LT,
+  TK_LE,
+  TK_GT,
+  TK_GE,
+  TK_PLUS,
+  TK_MINUS,
+  TK_STAR,
+  TK_SLASH,
+  TK_PERCENT,
+  // Other operators
+  TK_INC,
+  TK_DEC,
+  TK_NOT,
+  TK_COLON,
+  TK_LPAREN,
+  TK_RPAREN,
+  TK_LBRACE,
+  TK_RBRACE,
+  TK_SEMI,
+  TK_HASH
 };
 
-// Error messages. Static, so it is shared by all instances and can be placed
-// in ROM instead of taking RAM in every object.
-const LittleC::err_msg LittleC::errors[30] =
+// Keywords, in the order of their tokens
+static const char* const KEYWORDS[] =
 {
-  {SYNTAX,          "Syntax error"},
-  {NO_EXP,          "No expression present"},
-  {PAREN_EXPECTED,  "Parentheses expected"},
-  {QUOTE_EXPECTED,  "Closing quote expected"},
-  {TOO_LONG_TOKEN,  "Token is too long"},
-  {UNBAL_BRACES,    "Unbalanced braces"},
-  {DUP_VAR,         "Duplicate variable name"},
-  {DUP_FUNC,        "Duplicate function name"},
-  {TYPE_EXPECTED,   "Type specifier expected"},
-  {SEMI_EXPECTED,   "Semicolon expected"},
-  {NEST_FUNC,       "Too many nested function calls"},
-  {RET_NOCALL,      "Return without call"},
-  {PARAM_ERR,       "Parameter error"},
-  {NOT_VAR,         "Not a variable"},
-  {NOT_STRING,      "Not a string"},
-  {BRACE_EXPECTED,  "{ expected (control statements must use blocks)"},
-  {COLON_EXPECTED,  "Colon expected"},
-  {WHILE_EXPECTED,  "While expected"},
-  {UNBAL_PARENS,    "Unbalanced parentheses"},
-  {FUNC_UNDEF,      "Function undefined"},
-  {TOO_MANY_LVARS,  "Too many local variables"},
-  {DIV_BY_ZERO,     "Division by zero"},
-  {UNDEFINED_TOKEN, "Undefined token"},
-  {TOO_MANY_FUNCS,  "Too many functions"},
-  {TOO_MANY_GVARS,  "Too many global variables"},
-  {TOO_DEEP_NESTING,"Nesting is too deep"},
-  {EXECUTION_LIMIT, "Script execution limit exceeded"},
-  {MAIN_NOT_FOUND,  "main() not found"},
-  {OUTPUT_ABORTED,  "Output aborted"},
-  {END_ERR,         "Error Not Found"}
+  "void", "char", "int", "if", "else", "for", "do", "while", "switch", "case",
+  "default", "return", "continue", "break"
+};
+
+// Opcodes. An instruction is the opcode byte and its operands, read with
+// memcpy(no alignment). Columns: operands | size in bytes | effect.
+// A - size of an address, sizeof(LITTLEC_ADDR_TYPE): 2 by default.
+// a, b - the two values on top of the stack, b on the very top.
+enum Opcode : uint8_t
+{
+  OP_HALT,    // -               1    end of the run
+  OP_PUSH8,   // s8              2    push the constant
+  OP_PUSH16,  // s16             3    push the constant
+  OP_PUSH32,  // s32             5    push the constant
+  OP_PUSHS,   // addr            1+A  push the text offset of a string literal
+  OP_POP,     // -               1    drop the top
+  OP_LDL,     // u8 slot         2    push a local: fp[slot]
+  OP_LDG,     // u8 index        2    push a global
+  OP_STL,     // u8 slot         2    store the top into an int local, the top stays
+  OP_STLC,    // u8 slot         2    cut the top to char, store it into a char local, the top stays
+  OP_STG,     // u8 index        2    store the top into an int global, the top stays
+  OP_STGC,    // u8 index        2    cut the top to char, store it into a char global, the top stays
+  OP_INC,     // u8 flags, u8    3    ++/-- of a local or global in place(INC_* flags), push its new or old value
+  OP_ZL,      // u8 slot         2    zero a local(a declaration without an initializer)
+  OP_CHL,     // u8 slot         2    cut a local to char in place(a char parameter)
+  OP_CHR,     // -               1    cut the top to char(return from a char function)
+  OP_ADD,     // -               1    pop b, a; push a + b(wraps)
+  OP_SUB,     // -               1    pop b, a; push a - b(wraps)
+  OP_MUL,     // -               1    pop b, a; push a * b(wraps)
+  OP_DIV,     // -               1    pop b, a; push a / b; "Division by zero"
+  OP_MOD,     // -               1    pop b, a; push a % b; "Division by zero"
+  OP_EQ,      // -               1    pop b, a; push a == b(0 or 1)
+  OP_NE,      // -               1    pop b, a; push a != b(0 or 1)
+  OP_LT,      // -               1    pop b, a; push a < b(0 or 1)
+  OP_LE,      // -               1    pop b, a; push a <= b(0 or 1)
+  OP_GT,      // -               1    pop b, a; push a > b(0 or 1)
+  OP_GE,      // -               1    pop b, a; push a >= b(0 or 1)
+  OP_NEG,     // -               1    top = -top(wraps)
+  OP_NOT,     // -               1    top = !top(0 or 1)
+  OP_BOOL,    // -               1    top = (top != 0)
+  OP_JMP,     // addr            1+A  jump
+  OP_JZ,      // addr            1+A  pop; jump if it was 0
+  OP_JNZ,     // addr            1+A  pop; jump if it wasn't 0
+  OP_ANDJ,    // addr            1+A  &&: if the top is 0 jump(it stays), else pop
+  OP_ORJ,     // addr            1+A  ||: if the top isn't 0 make it 1 and jump, else pop
+  OP_CASENE,  // s32, addr       5+A  jump if the top isn't the value; the top stays(switch)
+  OP_ENTER,   // u8 count        2    reserve count slots for the locals of the function
+  OP_CALL,    // u8 func, u8 n   3    call a user function, its n arguments are on the stack
+  OP_CALLH,   // u8 func, u8 n   3    call a host function: replace its n arguments(2n slots
+              //                      if typed) with the result
+  OP_RET,     // u8 n            2    return the top, the frame and its n arguments are dropped
+  OP_PRINT,   // u8 n            2    pop n value-type pairs, print them, push 0
+  OP_PRINTLN, // u8 n            2    pop n value-type pairs, print them and a new line, push 0
+  OP_PUTS,    // -               1    print the string on top and a new line, replace it with 0
+  OP_PUTCH,   // -               1    print the low 8 bits of the top as a character, the top stays
+  OP_ABS,     // -               1    top = |top|(abs(INT_MIN) is INT_MIN)
+  OP_SQRT,    // -               1    top = integer square root of top, 0 for top <= 0
+  OP_MULDIV,  // -               1    pop 2; top = a * b / top: 64 bit, rounded
+  OP_HYPOT,   // -               1    pop; top = square root of a * a + b * b: 64 bit, rounded
+  OP_SINR,    // -               1    pop; top = a * sin(b), b in millidegrees, rounded
+  OP_COSR,    // -               1    pop; top = a * cos(b), b in millidegrees, rounded
+  OP_ATAN2,   // -               1    pop; top = angle of the point(x = b, y = a) in millidegrees, -179999...180000
+  OP_MIN,     // -               1    pop; top = the smaller of a and b
+  OP_MAX,     // -               1    pop; top = the bigger of a and b
+  OP_CLAMP    // -               1    pop 2; top = value limited to lo...hi, lo > hi is an error
+};
+
+// Flags of OP_INC
+static const uint8_t INC_GLOBAL = 0x01u;
+static const uint8_t INC_CHAR   = 0x02u;
+static const uint8_t INC_POST   = 0x04u;
+static const uint8_t INC_DEC    = 0x08u;
+
+// Precedences: higher binds tighter
+static const uint8_t PREC_COMMA  = 1u;
+static const uint8_t PREC_ASSIGN = 2u;
+static const uint8_t PREC_COND   = 3u;
+static const uint8_t PREC_UNARY  = 10u;
+
+// Binary operators: precedence and opcode, indexed by token - TK_COMMA
+static const struct
+{
+  uint8_t prec;
+  uint8_t op;
+} OPERATORS[] =
+{
+  {PREC_COMMA,  OP_HALT}, // ,
+  {PREC_ASSIGN, OP_HALT}, // =
+  {PREC_ASSIGN, OP_ADD},  // +=
+  {PREC_ASSIGN, OP_SUB},  // -=
+  {PREC_ASSIGN, OP_MUL},  // *=
+  {PREC_ASSIGN, OP_DIV},  // /=
+  {PREC_ASSIGN, OP_MOD},  // %=
+  {PREC_COND,   OP_HALT}, // ?
+  {4u,          OP_ORJ},  // ||
+  {5u,          OP_ANDJ}, // &&
+  {6u,          OP_EQ},   // ==
+  {6u,          OP_NE},   // !=
+  {7u,          OP_LT},   // <
+  {7u,          OP_LE},   // <=
+  {7u,          OP_GT},   // >
+  {7u,          OP_GE},   // >=
+  {8u,          OP_ADD},  // +
+  {8u,          OP_SUB},  // -
+  {9u,          OP_MUL},  // *
+  {9u,          OP_DIV},  // /
+  {9u,          OP_MOD}   // %
+};
+
+// No instruction: fp1()...fp9() only give their argument a type
+static const uint8_t NO_OP = OP_HALT;
+
+// Built-in function: the fields of LittleC::HostFunctionDesc, with an opcode
+// instead of a function
+struct BuiltinDesc
+{
+  const char* name; // name used by scripts
+  uint8_t op;       // instruction, NO_OP - none
+  int args;         // number of arguments, ANY_ARGS - any
+  uint8_t kind;     // how it gets the arguments
+  uint8_t type;     // result type
+};
+
+// Built-in functions. A new one is a row here and, if it has an instruction of
+// its own, a case for it in Run(). ARGS_VALUES and ARGS_STRING instructions
+// take their args values from the stack and leave the result in their place,
+// an ARGS_TYPED one gets the count as an operand and takes count value-type
+// pairs.
+static const BuiltinDesc BUILTINS[] =
+{
+  {"print",   OP_PRINT,   LittleC::ANY_ARGS, LittleC::ARGS_TYPED,  LittleC::T_VOID},
+  {"println", OP_PRINTLN, LittleC::ANY_ARGS, LittleC::ARGS_TYPED,  LittleC::T_VOID},
+  {"puts",    OP_PUTS,    1,                 LittleC::ARGS_STRING, LittleC::T_VOID},
+  {"putch",   OP_PUTCH,   1,                 LittleC::ARGS_VALUES, LittleC::T_INT},
+  {"abs",     OP_ABS,     1,                 LittleC::ARGS_VALUES, LittleC::T_INT},
+  {"sqrt",    OP_SQRT,    1,                 LittleC::ARGS_VALUES, LittleC::T_INT},
+  {"muldiv",  OP_MULDIV,  3,                 LittleC::ARGS_VALUES, LittleC::T_INT},
+  {"hypot",   OP_HYPOT,   2,                 LittleC::ARGS_VALUES, LittleC::T_INT},
+  {"sinr",    OP_SINR,    2,                 LittleC::ARGS_VALUES, LittleC::T_INT},
+  {"cosr",    OP_COSR,    2,                 LittleC::ARGS_VALUES, LittleC::T_INT},
+  {"atan2",   OP_ATAN2,   2,                 LittleC::ARGS_VALUES, LittleC::T_INT},
+  {"min",     OP_MIN,     2,                 LittleC::ARGS_VALUES, LittleC::T_INT},
+  {"max",     OP_MAX,     2,                 LittleC::ARGS_VALUES, LittleC::T_INT},
+  {"clamp",   OP_CLAMP,   3,                 LittleC::ARGS_VALUES, LittleC::T_INT},
+  {"fp1",     NO_OP,      1,                 LittleC::ARGS_VALUES, LittleC::T_FP1},
+  {"fp2",     NO_OP,      1,                 LittleC::ARGS_VALUES, LittleC::T_FP2},
+  {"fp3",     NO_OP,      1,                 LittleC::ARGS_VALUES, LittleC::T_FP3},
+  {"fp4",     NO_OP,      1,                 LittleC::ARGS_VALUES, LittleC::T_FP4},
+  {"fp5",     NO_OP,      1,                 LittleC::ARGS_VALUES, LittleC::T_FP5},
+  {"fp6",     NO_OP,      1,                 LittleC::ARGS_VALUES, LittleC::T_FP6},
+  {"fp7",     NO_OP,      1,                 LittleC::ARGS_VALUES, LittleC::T_FP7},
+  {"fp8",     NO_OP,      1,                 LittleC::ARGS_VALUES, LittleC::T_FP8},
+  {"fp9",     NO_OP,      1,                 LittleC::ARGS_VALUES, LittleC::T_FP9}
+};
+// Number of built-in functions, also "not a built-in"
+static const uint32_t BUILTINS_CNT = sizeof(BUILTINS) / sizeof(BUILTINS[0]);
+
+// Largest #recursion_depth: the stack still fits an int
+static const uint32_t RECURSION_DEPTH_MAX = 1000u;
+
+// CORDIC for sinr(), cosr(), atan2(): 40 steps, angles in millidegrees
+// scaled by 2^ANGLE_SHIFT, lengths scaled by 2^LENGTH_SHIFT - both leave room
+// in 64 bits for 32 bit inputs and the growth of the vector(1.65 * 1.42)
+static const uint32_t CORDIC_STEPS = 40u;
+static const uint32_t ANGLE_SHIFT = 32u;
+static const uint32_t LENGTH_SHIFT = 28u;
+// atan(2^-i) in millidegrees * 2^32
+static const int64_t CORDIC_ATAN[CORDIC_STEPS] =
+{
+  193273528320000, 114096026022116, 60285206653438, 30601712201999,
+  15360239180174, 7687607525180, 3844741809596, 1922488225072,
+  961258779584, 480631223236, 240315840801, 120157949048,
+  60078978105, 30039489500, 15019744806, 7509872410,
+  3754936206, 1877468103, 938734052, 469367026,
+  234683513, 117341756, 58670878, 29335439,
+  14667720, 7333860, 3666930, 1833465,
+  916732, 458366, 229183, 114592,
+  57296, 28648, 14324, 7162,
+  3581, 1790, 895, 448
+};
+// 1 / gain of the 40 steps(0.60725293500888...) * 2^48, in two parts:
+// r * the whole of it doesn't fit 64 bits
+static const int64_t CORDIC_KINV_HI = 2608131496; // bits 47...16
+static const int64_t CORDIC_KINV_LO = 17246;      // bits 15...0
+
+// Powers of 10 for fixed-point output
+static const uint32_t POW10[] = {1u, 10u, 100u, 1000u, 10000u, 100000u, 1000000u, 10000000u, 100000000u, 1000000000u};
+
+// Error messages
+static const char* const ERR_SYNTAX       = "Syntax error";
+static const char* const ERR_PAREN        = "Parentheses expected";
+static const char* const ERR_QUOTE        = "Closing quote expected";
+static const char* const ERR_BRACES       = "Unbalanced braces";
+static const char* const ERR_DUP_VAR      = "Duplicate variable name";
+static const char* const ERR_DUP_FUNC     = "Duplicate function name";
+static const char* const ERR_TYPE         = "Type specifier expected";
+static const char* const ERR_SEMI         = "Semicolon expected";
+static const char* const ERR_PARAM        = "Parameter error";
+static const char* const ERR_NOT_VAR      = "Not a variable";
+static const char* const ERR_FUNC_UNDEF   = "Function undefined";
+static const char* const ERR_RANGE        = "Result out of range";
+static const char* const ERR_CLAMP        = "Clamp limits reversed";
+static const char* const ERR_DIV_ZERO     = "Division by zero";
+static const char* const ERR_NEST         = "Nesting is too deep";
+static const char* const ERR_STACK        = "Script stack overflow";
+static const char* const ERR_DIRECTIVE    = "Unknown directive";
+static const char* const ERR_DIR_LINE     = "Directive not on its own line";
+static const char* const ERR_DIR_FUNC     = "Directive inside a function";
+static const char* const ERR_DEPTH        = "Bad recursion depth(0...1000)";
+static const char* const ERR_LIMIT        = "Script execution limit exceeded";
+static const char* const ERR_NO_MAIN      = "main() not found";
+static const char* const ERR_OUTPUT       = "Output aborted";
+static const char* const ERR_COLON        = "Colon expected";
+static const char* const ERR_WHILE        = "While expected";
+static const char* const ERR_BIT_OP       = "Bit operators not supported";
+static const char* const ERR_ESCAPE       = "Unknown escape";
+static const char* const ERR_NUMBER       = "Number too big";
+static const char* const ERR_COMMENT      = "Comment not closed";
+static const char* const ERR_VOID         = "Void value used";
+static const char* const ERR_VOID_RETURN  = "Void function returns value";
+static const char* const ERR_MISMATCH     = "Type mismatch";
+static const char* const ERR_BREAK        = "Break outside loop";
+static const char* const ERR_CONTINUE     = "Continue outside loop";
+static const char* const ERR_CASE         = "Case outside switch";
+static const char* const ERR_DUP_CASE     = "Duplicate case";
+static const char* const ERR_LISTING      = "Program listing too big";
+static const char* const ERR_COMPILED     = "Compiled program too big";
+static const char* const ERR_GLOBALS      = "Too many globals";
+static const char* const ERR_FUNCTIONS    = "Too many functions";
+static const char* const ERR_LOCALS       = "Too many locals";
+static const char* const ERR_FUNC_BIG     = "Function too big";
+static const char* const ERR_HOSTS        = "Too many host functions";
+static const char* const ERR_TOO_MANY     = "Too many arguments";
+static const char* const ERR_FAILED       = "Function failed";
+static const char* const ERR_BUF_SMALL    = "Buffer too small";
+static const char* const ERR_BUF_ALIGN    = "Buffer not aligned";
+static const char* const ERR_CHANGED      = "Program text changed";
+static const char* const ERR_BYTECODE     = "Bad bytecode";
+static const char* const ERR_ORDER        = "Program not compiled";
+static const char* const ERR_NOT_RUNNING  = "Program not running";
+
+// *****************************************************************************
+// ***   Breakable: loop or switch being compiled   ****************************
+// *****************************************************************************
+struct LittleC::Breakable
+{
+  // Enclosing loop or switch
+  Breakable* prev = nullptr;
+  // This is a switch
+  bool is_switch = false;
+  // Chain of jumps to the end
+  uint32_t breaks = NO_ADDR;
+  // Chain of forward jumps to the continue target
+  uint32_t continues = NO_ADDR;
+  // Backward continue target, NO_ADDR - continue jumps forward
+  uint32_t loop_start = NO_ADDR;
+  // Switch: pending jump to the next case test
+  uint32_t tests = NO_ADDR;
+  // Switch: address of the first case test
+  uint32_t first_case = NO_ADDR;
+  // Switch: number of cases
+  uint32_t cases = 0u;
+  // Switch: address of the default label, NO_ADDR - none
+  uint32_t default_addr = NO_ADDR;
 };
 
 // *****************************************************************************
-// ***   Set buffer with program   *********************************************
+// ***   Ctx: compiler state   *************************************************
 // *****************************************************************************
-void LittleC::SetPgmBuffer(char* p_text, int size)
+struct LittleC::Ctx
 {
-  // Save program pointer
-  p_buf = p_text;
-  // Save program buffer size(zero if there is no buffer)
-  p_buf_size = (p_text == nullptr) ? 0 : size;
-  // Clear functions index
-  func_index = 0;
-  // Clear global variable index
-  gvar_index = 0;
-  // Error belongs to the previous program
-  ClearError();
+  // Pass
+  uint8_t pass = PASS_PRESCAN;
+  // Tokenizer: position after the current token
+  uint32_t pos = 0u;
+  // Start of the current token
+  uint32_t tok_start = 0u;
+  // End of the previous token
+  uint32_t prev_end = 0u;
+  // Current token
+  uint8_t tok = TK_END;
+  // Value of a number or character constant
+  int value = 0;
+  // Bytecode position
+  uint32_t here = 0u;
+  // PASS_LOCATE: address to stop at, found, position in the text
+  uint32_t locate = 0u;
+  bool located = false;
+  uint32_t locate_pos = 0u;
+  // Globals and functions so far
+  uint32_t globals = 0u;
+  uint32_t funcs = 0u;
+  // main() found
+  bool main_found = false;
+  // Inside a function
+  bool in_func = false;
+  // Return type of the function
+  uint8_t func_type = T_VOID;
+  // The function is main()
+  bool is_main = false;
+  // Parameters of the function
+  uint32_t params = 0u;
+  // Locals alive and the most at once in the function
+  uint32_t locals = 0u;
+  uint32_t locals_max = 0u;
+  // Entries of the table of locals(parameters too), start of the current
+  // block in it and the most entries at once in the program
+  uint32_t scope = 0u;
+  uint32_t block_scope = 0u;
+  uint32_t scope_max = 0u;
+  // Expression stack depth and the most in the function
+  int depth = 0;
+  int depth_max = 0;
+  // Sum of the frames of all functions and the largest one, in slots
+  uint32_t frame_sum = 0u;
+  uint32_t frame_max = 0u;
+  // #recursion_depth: the largest one
+  uint32_t recursion_depth = 0u;
+  // Globals before the first #private, all of them at the end of the pass
+  // if there is none
+  uint32_t public_globals = 0xFFFFFFFFu;
+  // Most stack used outside functions
+  int top_max = 0;
+  // Nesting
+  uint32_t nest = 0u;
+  // Innermost loop or switch
+  Breakable* brk = nullptr;
+};
+
+// *****************************************************************************
+// ***   Global: ToChar   ******************************************************
+// *****************************************************************************
+// * Truncation to a signed 8 bit char
+static inline int ToChar(int value)
+{
+  // Low 8 bits
+  int result = value & 0xFF;
+  // Sign
+  if(result >= 128) result -= 256;
+  // Return result
+  return result;
 }
 
 // *****************************************************************************
-// ***   Find the location of all functions in    ******************************
-// ***   the program and store global variables.   *****************************
+// ***   Global: IsNumeric   ***************************************************
 // *****************************************************************************
-bool LittleC::Prescan()
+// * int or char: not void, a string or fixed-point
+static inline bool IsNumeric(uint8_t type)
 {
-  bool result = false;
+  return (type == LittleC::T_INT) || (type == LittleC::T_CHAR);
+}
 
-  // Restore token budget
-  tokens_remaining = TOKEN_BUDGET;
-  // Clear error
-  ClearError();
+// *****************************************************************************
+// ***   Global: Wrap   ********************************************************
+// *****************************************************************************
+// * Unsigned result back to int: two's complement on every supported compiler
+static inline int Wrap(uint32_t value)
+{
+  return (int)value;
+}
 
-  // If we have pointer to buffer with program
-  if(p_buf != nullptr)
+// *****************************************************************************
+// ***   Global: Fits   ********************************************************
+// *****************************************************************************
+// * 64 bit result fits an int
+static inline bool Fits(int64_t value)
+{
+  return (value >= (int64_t)INT32_MIN) && (value <= (int64_t)INT32_MAX);
+}
+
+// *****************************************************************************
+// ***   Global: RoundShift   **************************************************
+// *****************************************************************************
+// * value / 2^shift rounded to nearest, halves away from zero
+static int64_t RoundShift(int64_t value, uint32_t shift)
+{
+  int64_t half = (int64_t)1 << (shift - 1u);
+  int64_t result = 0;
+  if(value >= 0) result = (value + half) >> shift;
+  else result = -((half - value) >> shift);
+  // Return result
+  return result;
+}
+
+// *****************************************************************************
+// ***   Global: Sqrt64   ******************************************************
+// *****************************************************************************
+// * Integer square root, bit by bit, rounded down
+static uint64_t Sqrt64(uint64_t value)
+{
+  uint64_t root = 0u;
+  uint64_t bit = (uint64_t)1 << 62;
+  while(bit > value) bit >>= 2;
+  while(bit != 0u)
   {
-    // Set result
-    result = true;
-
-    // Set program pointer to start of program buffer
-    prog = p_buf;
-
-    int brace = 0;  // When 0, this var tells us that current source position is outside of any function.
-
-    // Initialize functions index
-    func_index = 0;
-    // Initialize global variable index
-    gvar_index = 0;
-    // Initialize nesting depth guard: global variable initializers are
-    // evaluated during prescan and use the guarded expression parser
-    nest_depth = 0;
-    // Undefined token before prescan
-    tok = UNDEFTOK;
-
-    while((tok != END) && result)
+    if(value >= root + bit)
     {
-      // Bypass code inside functions
-      while(brace && (tok != END) && result)
-      {
-        result = get_token();
-        if(*token == '{') brace++;
-        if(*token == '}') brace--;
-      }
-
-      // If end reached or bad result - break the cycle
-      if((tok == END) || !result) break;
-
-      // Save current position
-      const char* tp = prog;
-      result = get_token();
-
-      // Is global var
-      if(((tok == VOID) || (tok == CHAR) || (tok == INT)) && result)
-      {
-        int datatype = tok; // Save data type
-        result = get_token();
-        if((token_type == IDENTIFIER) && result)
-        {
-          const char* fn = token_ptr;
-          result = get_token();
-          // Check if it function declaration
-          if((*token == '(') && result)
-          {
-            // See if function already defined.
-            for(int i = 0; i < func_index; i++)
-              if(!strcomp(func_table[i].func_name, fn))
-                result = sntx_err(DUP_FUNC, result);
-
-            if(func_index >= NUM_FUNC) result = sntx_err(TOO_MANY_FUNCS, result);
-
-            if(result)
-            {
-              func_table[func_index].loc = prog;
-              func_table[func_index].ret_type = datatype;
-              func_table[func_index].func_name = fn;
-              func_index++;
-              while((*token != ')') && (tok != END) && result) result = get_token();
-              // get_token() already left prog just past the ')', and it skips
-              // whitespace itself, so no manual advance is needed there: it
-              // would swallow the opening brace in "void main(){" style
-              // declarations and read past the buffer at the end of program.
-            }
-          }
-          else if(result) // If it not - must be global var
-          {
-            // Variable couldn't be type VOID
-            if(datatype != VOID)
-            {
-              prog = tp; // return to start of declaration
-              result = decl_global();
-            }
-            else
-            {
-              result = sntx_err(TYPE_EXPECTED, result);
-            }
-          }
-          else ; // Do nothing - MISRA rule
-        }
-      }
-      // Function without declared type
-      else if((token_type == IDENTIFIER) && result)
-      {
-        const char* fn = token_ptr;
-        result = get_token();
-        // Check if it function declaration
-        if((*token == '(') && result)
-        {
-          if(func_index >= NUM_FUNC) result = sntx_err(TOO_MANY_FUNCS, result);
-          if(result)
-          {
-            func_table[func_index].loc = prog;
-            func_table[func_index].ret_type = VOID; // Void by default if no declared type
-            func_table[func_index].func_name = fn;
-            func_index++;
-            while((*prog != ')') && (*prog != '\0')) prog++;
-            // Advance only past ')': at the end of the program(missing
-            // closing parenthesis) prog must stay on the terminator,
-            // otherwise next get_token() reads past the buffer.
-            if(*prog == ')') prog++;
-            // prog points to opening curly brace of function
-          }
-        }
-        else result = sntx_err(TYPE_EXPECTED, result); // Variables can't be declared without type
-      }
-      else if((*token == '{') && result) brace++;
-      else ; // Do nothing - MISRA rule
+      value -= root + bit;
+      root = (root >> 1) + bit;
     }
-
-    if(brace) result = sntx_err(UNBAL_BRACES, result);
+    else
+    {
+      root >>= 1;
+    }
+    bit >>= 2;
   }
+  // Return result
+  return root;
+}
 
-  // Clear number of variables
-  if(result == false)
+// *****************************************************************************
+// ***   Global: MulDiv   ******************************************************
+// *****************************************************************************
+// * a * b / c with a 64 bit product, rounded to nearest(halves away from
+// * zero). c isn't 0. false - the result doesn't fit an int.
+static bool MulDiv(int a, int b, int c, int& value)
+{
+  int64_t product = (int64_t)a * b;
+  int64_t quotient = product / c;
+  int64_t rest = product % c;
+  // Rest of at least half of the divisor: one more away from zero
+  int64_t rest_abs = (rest < 0) ? -rest : rest;
+  int64_t c_abs = (c < 0) ? -(int64_t)c : (int64_t)c;
+  if(2 * rest_abs >= c_abs) quotient += ((product < 0) != (c < 0)) ? -1 : 1;
+  bool result = Fits(quotient);
+  if(result) value = (int)quotient;
+  // Return result
+  return result;
+}
+
+// *****************************************************************************
+// ***   Global: Hypot   *******************************************************
+// *****************************************************************************
+// * Square root of a * a + b * b with 64 bits, rounded to nearest. false -
+// * the result doesn't fit an int.
+static bool Hypot(int a, int b, int& value)
+{
+  uint64_t sum = (uint64_t)((int64_t)a * a) + (uint64_t)((int64_t)b * b);
+  uint64_t root = Sqrt64(sum);
+  // (root + 0.5)^2 = root^2 + root + 0.25: below the sum - round up
+  if(sum - root * root > root) root++;
+  bool result = (root <= (uint64_t)INT32_MAX);
+  if(result) value = (int)root;
+  // Return result
+  return result;
+}
+
+// *****************************************************************************
+// ***   Global: SinCos   ******************************************************
+// *****************************************************************************
+// * r * sin(angle) or r * cos(angle), angle in millidegrees, rounded to
+// * nearest. CORDIC turns the vector(r, 0) by the angle. false - the result
+// * doesn't fit an int(only r = INT_MIN can do that).
+static bool SinCos(int r, int angle, bool cosine, int& value)
+{
+  // Angle to -180...180 degrees, then to -90...90: CORDIC turns at most
+  // 99.9 degrees. sin(180 - a) = sin(a), cos(180 - a) = -cos(a).
+  int a = angle % 360000;
+  if(a > 180000) a -= 360000;
+  if(a < -180000) a += 360000;
+  bool negate = false;
+  if(a > 90000)
   {
-    // Initialize global variable index
-    gvar_index = 0;
+    a = 180000 - a;
+    negate = true;
   }
+  else if(a < -90000)
+  {
+    a = -180000 - a;
+    negate = true;
+  }
+  else
+  {
+    ; // Nothing to do - MISRA rule
+  }
+  // Vector(r, 0) shortened in advance by the gain of the steps
+  int64_t x = ((r * CORDIC_KINV_HI) >> (32u - LENGTH_SHIFT)) + ((r * CORDIC_KINV_LO) >> (48u - LENGTH_SHIFT));
+  int64_t y = 0;
+  int64_t rest = (int64_t)a * ((int64_t)1 << ANGLE_SHIFT);
+  for(uint32_t i = 0u; i < CORDIC_STEPS; i++)
+  {
+    int64_t dx = x >> i;
+    int64_t dy = y >> i;
+    if(rest >= 0)
+    {
+      x -= dy;
+      y += dx;
+      rest -= CORDIC_ATAN[i];
+    }
+    else
+    {
+      x += dy;
+      y -= dx;
+      rest += CORDIC_ATAN[i];
+    }
+  }
+  int64_t result = RoundShift(cosine ? x : y, LENGTH_SHIFT);
+  if(cosine && negate) result = -result;
+  // Never more than |r|: the last steps may overshoot by a unit
+  int64_t r_abs = (r < 0) ? -(int64_t)r : (int64_t)r;
+  if(result > r_abs) result = r_abs;
+  if(result < -r_abs) result = -r_abs;
+  bool fits = Fits(result);
+  if(fits) value = (int)result;
+  // Return result
+  return fits;
+}
 
+// *****************************************************************************
+// ***   Global: Atan2   *******************************************************
+// *****************************************************************************
+// * Angle of the point(x, y) in millidegrees, -179999...180000, rounded to
+// * nearest; 0 for(0, 0). CORDIC turns the vector to the x axis and adds up
+// * the turns.
+static int Atan2(int y, int x)
+{
+  // Multiplied, not shifted: a left shift of a negative value is undefined
+  int64_t vx = (int64_t)x * ((int64_t)1 << LENGTH_SHIFT);
+  int64_t vy = (int64_t)y * ((int64_t)1 << LENGTH_SHIFT);
+  // Left half: turned by 180 degrees first
+  int64_t angle = 0;
+  if(vx < 0)
+  {
+    vx = -vx;
+    vy = -vy;
+    angle = (int64_t)((y < 0) ? -180000 : 180000) * ((int64_t)1 << ANGLE_SHIFT);
+  }
+  for(uint32_t i = 0u; (i < CORDIC_STEPS) && (vy != 0); i++)
+  {
+    int64_t dx = vx >> i;
+    int64_t dy = vy >> i;
+    if(vy > 0)
+    {
+      vx += dy;
+      vy -= dx;
+      angle += CORDIC_ATAN[i];
+    }
+    else
+    {
+      vx -= dy;
+      vy += dx;
+      angle -= CORDIC_ATAN[i];
+    }
+  }
+  int result = (int)RoundShift(angle, ANGLE_SHIFT);
+  // -180 degrees is 180
+  if(result == -180000) result = 180000;
+  // Return result
+  return result;
+}
+
+// *****************************************************************************
+// ***   Global: Calc   ********************************************************
+// *****************************************************************************
+// * Binary operator for constant expressions. False - division by zero.
+static bool Calc(uint8_t op, int a, int b, int& value)
+{
+  bool result = true;
+  // Arithmetic is unsigned: overflow wraps instead of being undefined
+  switch(op)
+  {
+    case OP_ADD: value = Wrap((uint32_t)a + (uint32_t)b); break;
+    case OP_SUB: value = Wrap((uint32_t)a - (uint32_t)b); break;
+    case OP_MUL: value = Wrap((uint32_t)a * (uint32_t)b); break;
+    case OP_DIV:
+      if(b == 0) result = false;
+      else if(b == -1) value = Wrap(0u - (uint32_t)a); // INT_MIN / -1 is INT_MIN
+      else value = a / b;
+      break;
+    case OP_MOD:
+      if(b == 0) result = false;
+      else if(b == -1) value = 0; // INT_MIN % -1 is 0
+      else value = a % b;
+      break;
+    case OP_EQ: value = (a == b); break;
+    case OP_NE: value = (a != b); break;
+    case OP_LT: value = (a < b); break;
+    case OP_LE: value = (a <= b); break;
+    case OP_GT: value = (a > b); break;
+    case OP_GE: value = (a >= b); break;
+    case OP_ANDJ: value = ((a != 0) && (b != 0)); break;
+    case OP_ORJ: value = ((a != 0) || (b != 0)); break;
+    default: result = false; break;
+  }
+  // Return result
+  return result;
+}
+
+// *****************************************************************************
+// ***   Global: ReadAddr   ****************************************************
+// *****************************************************************************
+static inline uint32_t ReadAddr(const uint8_t* ptr)
+{
+  // Bytecode isn't aligned: copy
+  LITTLEC_ADDR_TYPE addr;
+  memcpy(&addr, ptr, sizeof(addr));
+  // Return it
+  return addr;
+}
+
+// *****************************************************************************
+// ***   Global: ReadInt   *****************************************************
+// *****************************************************************************
+static inline int ReadInt(const uint8_t* ptr)
+{
+  // Bytecode isn't aligned: copy
+  int32_t value;
+  memcpy(&value, ptr, sizeof(value));
+  // Return it
+  return (int)value;
+}
+
+// *****************************************************************************
+// ***   Global: IsNameChar   **************************************************
+// *****************************************************************************
+static inline bool IsNameChar(char ch)
+{
+  return ((ch >= 'a') && (ch <= 'z')) || ((ch >= 'A') && (ch <= 'Z')) || ((ch >= '0') && (ch <= '9')) || (ch == '_');
+}
+
+// *****************************************************************************
+// ***   Global: IsDigit   *****************************************************
+// *****************************************************************************
+static inline bool IsDigit(char ch)
+{
+  return (ch >= '0') && (ch <= '9');
+}
+
+// *****************************************************************************
+// ***   Global: Align4   ******************************************************
+// *****************************************************************************
+static inline uint32_t Align4(uint32_t size)
+{
+  return (size + 3u) & ~3u;
+}
+
+// *****************************************************************************
+// ***   Public: SetOutput   ***************************************************
+// *****************************************************************************
+void LittleC::SetOutput(OutputCallback clbk, void* obj_ptr)
+{
+  // Callback
+  output = clbk;
+  // Its object
+  output_obj = obj_ptr;
+}
+
+// *****************************************************************************
+// ***   Public: SetClock   ****************************************************
+// *****************************************************************************
+void LittleC::SetClock(ClockFunction clk)
+{
+  clock = clk;
+}
+
+// *****************************************************************************
+// ***   Public: SetHostFunctions   ********************************************
+// *****************************************************************************
+void LittleC::SetHostFunctions(const HostFunctionDesc* table, int count, void* obj_ptr)
+{
+  // Table, no table without a pointer
+  host = table;
+  host_cnt = ((table != nullptr) && (count > 0)) ? (uint32_t)count : 0u;
+  // Object for the functions
+  host_obj = obj_ptr;
+}
+
+// *****************************************************************************
+// ***   Public: SetPgmBuffer   ************************************************
+// *****************************************************************************
+void LittleC::SetPgmBuffer(const char* txt, int size)
+{
+  // Program text
+  text = txt;
+  // Its size: up to size or a null character
+  text_size = 0u;
+  if((txt != nullptr) && (size > 0))
+  {
+    const char* end = (const char*)memchr(txt, '\0', (size_t)size);
+    text_size = (end != nullptr) ? (uint32_t)(end - txt) : (uint32_t)size;
+  }
+  // No program
+  required_size = 0u;
+  code_size = 0u;
+  stack_size = 0u;
+  globals_cnt = 0u;
+  functions_cnt = 0u;
+  globals = nullptr;
+  stack = nullptr;
+  functions = nullptr;
+  globals_tab = nullptr;
+  code = nullptr;
+  compiled = false;
+  running = false;
+  // No error
+  error_text = nullptr;
+  SetErrorPos(NO_POS);
+}
+
+// *****************************************************************************
+// ***   Public: CalculateRequiredSize   ***************************************
+// *****************************************************************************
+int LittleC::CalculateRequiredSize()
+{
+  // Clear the error
+  error_text = nullptr;
+  SetErrorPos(NO_POS);
+  // Nothing compiled
+  required_size = 0u;
+  compiled = false;
+  running = false;
+  // Every text offset must fit an address
+  bool result = (text_size < NO_ADDR);
+  if(!result) SetError(ERR_LISTING, NO_POS);
+  // Count everything
+  uint32_t dummy = 0u;
+  if(result) result = CompilePass(PASS_PRESCAN, dummy);
+  // Return size, 0 - error
+  return result ? (int)required_size : 0;
+}
+
+// *****************************************************************************
+// ***   Public: Compile   *****************************************************
+// *****************************************************************************
+bool LittleC::Compile(void* buf, int size)
+{
+  // Clear the error
+  error_text = nullptr;
+  SetErrorPos(NO_POS);
+  compiled = false;
+  running = false;
+  // Count first unless CalculateRequiredSize() already did: its error, if
+  // any, is the error of Compile()
+  bool result = (required_size != 0u) || (CalculateRequiredSize() != 0);
+  // Buffer: big enough and aligned
+  if(result && ((buf == nullptr) || (size < (int)required_size)))
+  {
+    SetError(ERR_BUF_SMALL, NO_POS);
+    result = false;
+  }
+  if(result && (((uintptr_t)buf & 3u) != 0u))
+  {
+    SetError(ERR_BUF_ALIGN, NO_POS);
+    result = false;
+  }
+  if(result)
+  {
+    // Layout: globals, functions, globals table, code, stack. The stack is
+    // last: it grows toward the end of the buffer.
+    uint8_t* ptr = (uint8_t*)buf;
+    globals = (int*)ptr;
+    ptr += globals_cnt * sizeof(int);
+    functions = (Function*)ptr;
+    ptr += Align4(functions_cnt * sizeof(Function));
+    globals_tab = (Global*)ptr;
+    ptr += Align4(globals_cnt * sizeof(Global));
+    code = ptr;
+    ptr += Align4(code_size);
+    stack = (int*)ptr;
+    // Globals start at zero
+    memset(globals, 0, globals_cnt * sizeof(int));
+    // Compile
+    uint32_t dummy = 0u;
+    result = CompilePass(PASS_COMPILE, dummy);
+  }
+  if(result)
+  {
+    // Run global initializers in declaration order, each with its budget
+    for(uint32_t i = 0u; (i < globals_cnt) && result; i++)
+    {
+      result = Run(globals_tab[i].init, stack, stack, 0u, LITTLEC_EXECUTION_BUDGET);
+    }
+  }
+  // Compiled only if everything was successful
+  compiled = result;
+  // Return result
+  return result;
+}
+
+// *****************************************************************************
+// ***   Public: Execute   *****************************************************
+// *****************************************************************************
+bool LittleC::Execute(uint32_t slice)
+{
+  // Clear the error, end a paused run
+  error_text = nullptr;
+  SetErrorPos(NO_POS);
+  running = false;
+  // Compile() must be done
+  bool result = compiled;
+  if(!result) SetError(ERR_ORDER, NO_POS);
+  // Private globals start fresh: their initializers run again, in declaration
+  // order, each with its budget
+  for(uint32_t i = public_cnt; (i < globals_cnt) && result; i++)
+  {
+    result = Run(globals_tab[i].init, stack, stack, 0u, LITTLEC_EXECUTION_BUDGET);
+  }
+  // Run main() through the call at address 0, on an empty stack
+  if(result) result = Run(0u, stack, stack, slice, 0u);
+  // Return result
+  return result;
+}
+
+// *****************************************************************************
+// ***   Public: Continue   ****************************************************
+// *****************************************************************************
+bool LittleC::Continue(uint32_t slice)
+{
+  // Clear the error
+  error_text = nullptr;
+  SetErrorPos(NO_POS);
+  // A run must be paused
+  bool result = running;
+  if(!result) SetError(ERR_NOT_RUNNING, NO_POS);
+  running = false;
+  // Go on where it paused
+  if(result) result = Run(run_pc, run_sp, run_fp, slice, 0u);
+  // Return result
   return result;
 }
 
 // *****************************************************************************
 // ***   Public: GetGlobalVariableName   ***************************************
 // *****************************************************************************
-bool LittleC::GetGlobalVariableName(int variable_idx, char* ptr, int n)
+bool LittleC::GetGlobalVariableName(int idx, char* ptr, int n)
 {
-  bool result = false;
-  // Check if valid variable index passed
-  if((variable_idx >= 0) && (variable_idx < gvar_index))
+  // Check index and buffer
+  bool result = compiled && (idx >= 0) && (idx < (int)public_cnt) && (ptr != nullptr) && (n > 0);
+  if(result)
   {
-    // Cycle to copy variable name, but not more than passed buffer length
-    for(int i = 0; i < n; i++)
-    {
-      // If delimiter found
-      if(isdelim(var_stack[variable_idx].name[i]))
-      {
-        // Null-terminate buffer, set result abd break the cycle
-        ptr[i] = '\0';
-        result = true;
-        break;
-      }
-      // Copy character to buffer
-      ptr[i] = var_stack[variable_idx].name[i];
-    }
-    // Name is longer than the buffer - truncate it. Callers pass fixed size
-    // UI buffers and some ignore the result, so the buffer must always be
-    // null-terminated, otherwise it is read out of bounds by strlen() later.
-    if((result == false) && (n > 0)) ptr[n - 1] = '\0';
+    // Name position and length
+    uint32_t pos = globals_tab[idx].name;
+    uint32_t len = NameLen(pos);
+    // Cut to the buffer
+    if(len > (uint32_t)n - 1u) len = (uint32_t)n - 1u;
+    // Copy and terminate
+    memcpy(ptr, &text[pos], len);
+    ptr[len] = '\0';
   }
   // Return result
   return result;
@@ -308,15 +990,12 @@ bool LittleC::GetGlobalVariableName(int variable_idx, char* ptr, int n)
 // *****************************************************************************
 // ***   Public: GetGlobalVariableValue   **************************************
 // *****************************************************************************
-bool LittleC::GetGlobalVariableValue(int variable_idx, int& val)
+bool LittleC::GetGlobalVariableValue(int idx, int& val)
 {
-  bool result = false;
-  // Check if valid variable index passed
-  if((variable_idx >= 0) && (variable_idx < gvar_index))
-  {
-    val = var_stack[variable_idx].data.value;
-    result = true;
-  }
+  // Check index
+  bool result = compiled && (idx >= 0) && (idx < (int)public_cnt);
+  // Value
+  if(result) val = globals[idx];
   // Return result
   return result;
 }
@@ -324,15 +1003,12 @@ bool LittleC::GetGlobalVariableValue(int variable_idx, int& val)
 // *****************************************************************************
 // ***   Public: SetGlobalVariableValue   **************************************
 // *****************************************************************************
-bool LittleC::SetGlobalVariableValue(int variable_idx, int val)
+bool LittleC::SetGlobalVariableValue(int idx, int val)
 {
-  bool result = false;
-  // Check if valid variable index passed
-  if((variable_idx >= 0) && (variable_idx < gvar_index))
-  {
-    var_stack[variable_idx].data.value = val;
-    result = true;
-  }
+  // Check index
+  bool result = compiled && (idx >= 0) && (idx < (int)public_cnt);
+  // Value, char is truncated
+  if(result) globals[idx] = (globals_tab[idx].type == T_CHAR) ? ToChar(val) : val;
   // Return result
   return result;
 }
@@ -340,48 +1016,18 @@ bool LittleC::SetGlobalVariableValue(int variable_idx, int val)
 // *****************************************************************************
 // ***   Public: ResetGlobalVariableValue   ************************************
 // *****************************************************************************
-bool LittleC::ResetGlobalVariableValue(int variable_idx)
+bool LittleC::ResetGlobalVariableValue(int idx)
 {
-  bool result = false;
-  // Restore token budget
-  tokens_remaining = TOKEN_BUDGET;
-  // Clear error
-  ClearError();
-
-  // Check if valid variable index passed
-  if((variable_idx >= 0) && (variable_idx < gvar_index))
-  {
-    result = true;
-
-    // Set prog pointer to global variable
-    prog = var_stack[variable_idx].name;
-
-    // Get token to pass variable name pointer
-    result = get_token();
-    // Double check that it is variable
-    if(token_type != IDENTIFIER) result = sntx_err(SYNTAX, result);
-
-    if(result)
-    {
-      // Data. Zero by default.
-      data_type data = {0};
-      // Another get token to find '=', ',' or ';'
-      result = get_token();
-      if((*token == '=') && result) // is an assignment at declaration
-      {
-        result = get_token();
-        if(result) result = eval_exp0(data); // get value and assign
-      }
-
-      // If variable declared without value - it should be 0 by default
-      // Apply the declared type to the value (char values are truncated)
-      if(result)
-      {
-        if(var_stack[variable_idx].data.type == CHAR) var_stack[variable_idx].data.value = (char)data.value;
-        else var_stack[variable_idx].data.value = data.value;
-      }
-    }
-  }
+  // Clear the error
+  error_text = nullptr;
+  SetErrorPos(NO_POS);
+  // The initializer runs on the stack: a paused run ends
+  running = false;
+  // Check index
+  bool result = compiled && (idx >= 0) && (idx < (int)public_cnt);
+  if(!result) SetError(ERR_ORDER, NO_POS);
+  // Run the initializer
+  if(result) result = Run(globals_tab[idx].init, stack, stack, 0u, LITTLEC_EXECUTION_BUDGET);
   // Return result
   return result;
 }
@@ -389,2351 +1035,2656 @@ bool LittleC::ResetGlobalVariableValue(int variable_idx)
 // *****************************************************************************
 // ***   Public: GetGlobalVariableCommentPtr   *********************************
 // *****************************************************************************
-bool LittleC::GetGlobalVariableCommentPtr(int variable_idx, const char*& ptr)
+bool LittleC::GetGlobalVariableCommentPtr(int idx, const char*& ptr)
 {
-  bool result = false;
-
-  // Check if valid variable index passed
-  if((variable_idx >= 0) && (variable_idx < gvar_index))
+  // Check index
+  bool result = compiled && (idx >= 0) && (idx < (int)public_cnt);
+  bool found = false;
+  if(result)
   {
-    const char* var_ptr = var_stack[variable_idx].name;
-
-    // Find comment start
-    while((*var_ptr != '\n') && (*var_ptr != '\r') && (*var_ptr != '\0') && !((var_ptr[0] == '/') && (var_ptr[1] == '/'))) var_ptr++;
-
-    if((var_ptr[0] == '/') && (var_ptr[1] == '/'))
+    // Start after the name
+    uint32_t pos = globals_tab[idx].name;
+    pos += NameLen(pos);
+    // Look for "//" up to the end of the line
+    while(!found && (At(pos) != '\0') && (At(pos) != '\n') && (At(pos) != '\r'))
     {
-      // Skip '//'
-      var_ptr += 2;
-      // Skip any white spaces
-      while(iswhite(*var_ptr)) var_ptr++;
-
-      // If it isn't new line or null-terminatoir character
-      if((*var_ptr != '\r') && (*var_ptr != '\n') && (*var_ptr != 0))
+      char ch = At(pos);
+      // Skip literals: "//" in them isn't a comment
+      if((ch == '"') || (ch == '\''))
       {
-        // Set pointer
-        ptr = var_ptr;
-        // Set result flag
-        result = true;
+        pos++;
+        while((At(pos) != ch) && (At(pos) != '\0') && (At(pos) != '\n') && (At(pos) != '\r'))
+        {
+          // Escaped character
+          if(At(pos) == '\\') pos++;
+          pos++;
+        }
+        if(At(pos) == ch) pos++;
       }
-    }
-  }
-  // Return result
-  return result;
-}
-
-// *****************************************************************************
-// ***   Execute a program   ***************************************************
-// *****************************************************************************
-bool LittleC::Execute()
-{
-  bool result = false;
-
-  // Restore token budget
-  tokens_remaining = TOKEN_BUDGET;
-  // Clear error
-  ClearError();
-
-  // For data returned from main()
-  data_type data;
-
-  // Set program pointer to start of program buffer
-  prog = p_buf;
-  // Set token to undefined before start
-  tok = UNDEFTOK;
-
-  // Initialize the CALL stack index
-  functos = 0;
-  // Initialize local variable stack index
-  lvartos = gvar_index;
-  // Initialize nesting depth guard(increment/decrement are balanced on all
-  // paths, so it should be zero already - this is just a safety measure)
-  nest_depth = 0;
-  // Clear ret value
-  ret_data = {0};
-
-  // Setup call to main()
-  int idx = find_func("main");  // find program starting point
-  if(idx != -1)
-  {
-    prog = func_table[idx].loc;
-    prog--; // back up to opening '('
-    strncpy(token, "main", sizeof(token));
-    result = call(data);  // call main() to start interpreting
-  }
-  else
-  {
-    result = sntx_err(MAIN_NOT_FOUND);
-    // This error has no position in the program
-    error_line_ptr = nullptr;
-  }
-
-  return result;
-}
-
-// *****************************************************************************
-// ***   Output formatted text through the callback   **************************
-// *****************************************************************************
-bool LittleC::Output(const char* fmt, ...)
-{
-  bool result = true;
-
-  // No callback - output is discarded
-  if(output_clbk != nullptr)
-  {
-    va_list args;
-    va_start(args, fmt);
-    result = output_clbk(output_obj, fmt, args);
-    va_end(args);
-    // Host stopped the execution
-    if(!result) result = sntx_err(OUTPUT_ABORTED);
-  }
-
-  return result;
-}
-
-// *****************************************************************************
-// ***   Interpret a single statement or block of code. When       *************
-// ***   interp_block() returns from its initial call, the final   *************
-// ***   brace (or a return) in main() has been encountered.       *************
-// *****************************************************************************
-bool LittleC::interp_block(void)
-{
-  bool result = true;
-
-  // Block flag
-  bool block = false;
-
-  // Save local var stack index
-  int lvartemp = lvartos;
-
-  // Limit nesting depth: every nested block, function call or parenthesized
-  // expression recurses on the native task stack which is only a few
-  // kilobytes, so runaway recursion in a script(deeply nested blocks or a
-  // recursive function) would overflow it and corrupt memory. Check before
-  // increment to keep the counter balanced with the early return.
-  if(nest_depth >= NEST_DEPTH_MAX)
-  {
-    return sntx_err(TOO_DEEP_NESTING);
-  }
-  nest_depth++;
-
-  do
-  {
-    result = get_token();
-
-    // If bad result - break the cycle
-    if(result == false) break;
-
-    // See what kind of token is up
-    if((token_type == IDENTIFIER) || (*token == INC) || (*token == DEC) || (*token == '(')) // Not a keyword, so process expression.
-    {
-      data_type data = {0};
-      result = eval_exp00(data); // process the expression
-      if(*token != ';') result = sntx_err(SEMI_EXPECTED, result);
-    }
-    else if(token_type == BLOCK) // if block delimiter
-    {
-      // If end of block - break the cycle
-      if(*token == '}')
+      // Skip a /* */ comment
+      else if((ch == '/') && (At(pos + 1u) == '*'))
       {
-        break;
+        pos += 2u;
+        while((At(pos) != '\0') && !((At(pos) == '*') && (At(pos + 1u) == '/'))) pos++;
+        if(At(pos) != '\0') pos += 2u;
       }
-      else if(block) // block inside other block
+      // Comment found
+      else if((ch == '/') && (At(pos + 1u) == '/'))
       {
-        putback(); // restore token to input stream for further processing by interp_block()
-        result = interp_block();
+        // Skip "//" and leading blanks
+        pos += 2u;
+        while((At(pos) == ' ') || (At(pos) == '\t')) pos++;
+        // Pointer to the comment
+        ptr = &text[pos];
+        found = true;
       }
       else
       {
-        block = true; // is a block - interpreting block, not statement
+        pos++;
       }
     }
-    else // is keyword
-    {
-      switch(tok)
-      {
-        case CHAR:
-        case INT:       // declare local variables
-          putback();
-          result = decl_local();
-          break;
-        case RETURN:    // return from function call
-          result = func_ret();
-          tok = RETURN; // Restore tok after return function evaluation
-          break;
-        case IF:        // process an if statement
-          result = exec_if();
-          break;
-        case ELSE:      // process an else statement
-          result = find_eob(); // find end of else block and continue execution
-          break;
-        case WHILE:     // process a while loop
-          result = exec_while();
-          break;
-        case DO:        // process a do-while loop
-          result = exec_do();
-          break;
-        case FOR:       // process a for loop
-          result = exec_for();
-          break;
-        case CONTINUE:  // continue loop execution
-          break;
-        case BREAK:     // break loop execution
-          break;
-        case SWITCH:  // handle a switch statement 
-          result = exec_switch();
-          break; 
-        case END:
-          result = false;
-          break;
-      }
-    }
-  } while(block && (tok != END) && (tok != RETURN) && (tok != CONTINUE) && (tok != BREAK) && result);
-
-  // Reset the local var stack
-  lvartos = lvartemp;
-
-  // Leaving this nesting level
-  nest_depth--;
-
-  return result;
-}
-
-// *****************************************************************************
-// ***   Return the entry point of the specified function.   *******************
-// ***   Return NULL if not found.                           *******************
-// *****************************************************************************
-int LittleC::find_func(const char *name)
-{
-  int idx = -1;
-
-  for(int i = 0; i < func_index; i++)
-  {
-    if(!strcomp(name, func_table[i].func_name))
-    {
-      idx = i;
-      break;
-    }
   }
-
-  return idx;
- }
-
-// *****************************************************************************
-// ***   Declare a global variable   *******************************************
-// *****************************************************************************
-bool LittleC::decl_global(void)
-{
-  bool result = get_token();  // get type
-
-  int vartype = tok; // save var type
-
-  // Process comma-separated list
-  do
-  {
-    // Make already declared globals visible to the initializer
-    // expression (e.g. int h = g * 3;). During prescan lvartos is 0,
-    // so find_var() would not see any of the globals otherwise.
-    lvartos = gvar_index;
-
-    // Guard against overflowing the shared variable array. Globals occupy
-    // the bottom of var_stack, so this also reserves room for locals.
-    if(gvar_index >= NUM_VARS)
-    {
-      result = sntx_err(TOO_MANY_GVARS, result);
-      break;
-    }
-
-    var_stack[gvar_index].data.type = vartype;
-    var_stack[gvar_index].data.value = 0;  // init to 0
-    if(result) result = get_token(); // Get token to get variable name pointer
-    var_stack[gvar_index].name = token_ptr; // Save pointer to variable name
-
-    if(token_type != IDENTIFIER) result = sntx_err(SYNTAX, result);
-
-    // See if variable is a duplicate
-    for(int i = 0; (i < gvar_index) && result; i++)
-      if(!strcomp(var_stack[i].name, token_ptr))
-        result = sntx_err(DUP_VAR);
-
-    if(result)
-    {
-      result = get_token(); // Another get token to find '=', ',' or ';'
-      if((*token == '=') && result) // is an assignment at declaration
-      {
-        data_type data = {0};
-        result = get_token();
-        if(result) result = eval_exp0(data); // get value and assign
-        // Apply the declared type to the value (char values are truncated)
-        if(var_stack[gvar_index].data.type == CHAR) var_stack[gvar_index].data.value = (char)data.value;
-        else var_stack[gvar_index].data.value = data.value;
-      }
-      gvar_index++;
-    }
-  } while((*token == ',') && result);
-
-  if(*token != ';') result = sntx_err(SEMI_EXPECTED, result);
-
-  return result;
+  // Return result
+  return found;
 }
 
 // *****************************************************************************
-// ***   Declare a local variable   ********************************************
+// ***   Public: GetString   ***************************************************
 // *****************************************************************************
-bool LittleC::decl_local(void)
+int LittleC::GetString(int value, char* ptr, int n)
 {
-  bool result = get_token(); // Get variable type
-
-  // Variable struct to add into stack
-  var_type var = {nullptr, {tok, 0}};
-
-  // Process comma-separated list
-  do
+  int result = -1;
+  uint32_t pos = (uint32_t)value;
+  // A string value is the text offset of a literal's opening quote
+  if((value >= 0) && (pos < text_size) && (text[pos] == '"') && (ptr != nullptr) && (n > 0))
   {
-    var.data.value = 0; // init to 0
-    if(result) result = get_token(); // Get token to get variable name pointer
-    if(token_type != IDENTIFIER) result = sntx_err(SYNTAX, result);
-    if(result)
+    result = 0;
+    pos++;
+    while((At(pos) != '"') && (At(pos) != '\0'))
     {
-      var.name = token_ptr; // Save pointer to variable name
-      result = get_token(); // Another get token to find '=', ',' or ';'
-      if((*token == '=') && result) // is an assignment at declaration
-      {
-        data_type data = { 0 };
-        result = get_token();
-        if(result) result = eval_exp0(data); // get value and assign
-        // Apply the declared type to the value, the same way assign_var()
-        // does for assignments: char values are truncated
-        if(var.data.type == CHAR) var.data.value = (char)data.value;
-        else var.data.value = data.value;
-      }
+      // Character or escape
+      int ch = At(pos);
+      if(ch == '\\') Escape(pos, ch);
+      else pos++;
+      // Copied while it fits, counted to the end
+      if(result < n - 1) ptr[result] = (char)ch;
+      result++;
     }
-    if(result) result = local_push(var);
-  } while((*token==',') && result);
-
-  if(*token != ';') result = sntx_err(SEMI_EXPECTED, result);
-
-  return result;
-}
-
-// *****************************************************************************
-// ***   Call a function   *****************************************************
-// *****************************************************************************
-bool LittleC::call(data_type& data)
-{
-  bool result = true;
-
-  int idx = find_func(token); // find entry point of function
-  if(idx == -1)
-  {
-    result = sntx_err(FUNC_UNDEF); // function not defined
+    // Terminate what was copied
+    ptr[(result < n - 1) ? result : (n - 1)] = '\0';
   }
-  else
-  {
-    int arg_count = 0;
-    int lvartemp = lvartos;  // save local var stack index
-    result = get_args(arg_count);  // get function arguments
-    const char* temp = prog; // save return location
-    if(result)
-    {
-      result = func_push(lvartemp);  // save local var stack index
-      prog = func_table[idx].loc;  // reset prog to start of function
-    }
-    if(result) result = get_params(arg_count); // load the function's parameters with the values of the arguments
-    if(result) result = interp_block(); // interpret the function
-    if(result)
-    {
-      data = ret_data; // Copy return value
-      data.type = func_table[idx].ret_type; // Set type from function prototype
-      prog = temp; // reset the program pointer
-      result = func_pop(lvartos); // reset the local var stack
-    }
-  }
-
-  return result;
-}
-
-// *****************************************************************************
-// ***   Push the arguments to a function onto the local variable stack   ******
-// *****************************************************************************
-bool LittleC::get_args(int& count)
-{
-  bool result = true;
-  struct var_type var = {"", ARG, 0};
-
-  // Clear arguments count
-  count = 0;
-
-  // Get first token and check if it '('
-  result = get_token();
-  if(*token != '(') result = sntx_err(PAREN_EXPECTED, result);
-
-  if(result)
-  {
-    // Get another token to check if it is ')' - if it is, function has no arguments
-    result = get_token();
-    if((*token != ')') && result)
-    {
-      // If function has arguments and token isn't ')' - put it back
-      putback();
-      // Process a comma-separated list of values
-      do
-      {
-        data_type data = {0};
-        result = eval_exp(data);
-        var.data.value = data.value;
-        if(result) result = local_push(var);
-        if(result) result = get_token();
-        count++;
-      } while((*token == ',') && result);
-    }
-  }
-
-  if(*token != ')') result = sntx_err(PAREN_EXPECTED, result);
-
-  return result;
-}
-
-// *****************************************************************************
-// ***   Get function parameters   *********************************************
-// *****************************************************************************
-bool LittleC::get_params(int count)
-{
-  bool result = true;
-
-  // Find first argument on the stack
-  int si = lvartos - count;
-
-  // Clear token to enter the cycle
-  *token = '\0';
-
-  // No arguments case
-  if(count == 0) result = get_token();
-
-  // Process comma-separated list of parameters. Stop when either
-  // all arguments processed or ')' reached.
-  for(int i = 0; (i < count) && (*token != ')') && result; i++, si++)
-  {
-    result = get_token();
-    // Check token type - should be type token
-    if((tok != INT) && (tok != CHAR))
-    {
-      result = sntx_err(TYPE_EXPECTED, result);
-      break;
-    }
-    var_stack[si].data.type = tok; // Set argument type
-    // Apply the declared type to the passed value (char values are truncated)
-    if(tok == CHAR) var_stack[si].data.value = (char)var_stack[si].data.value;
-    if(result) result = get_token(); // Get token to get variable name pointer
-    // Parameter name must be an identifier: get_token() succeeds for a number
-    // or a delimiter but leaves token_ptr null, and that null would be stored
-    // in a live var_stack slot and dereferenced by a later variable lookup.
-    if(token_type != IDENTIFIER) result = sntx_err(SYNTAX, result);
-    var_stack[si].name = token_ptr; // Save pointer to variable name
-    if(result) result = get_token(); // Another get token followed after variable name
-  }
-
-  // Check that number of passed arguments match function arguments
-  if(si != lvartos)      result = sntx_err(PARAM_ERR, result);
-  else if(*token != ')') result = sntx_err(PAREN_EXPECTED, result);
-  else ; // Do nothing - MISRA rule
-
-  return result;
-}
-
-// *****************************************************************************
-// ***   Return from a function   **********************************************
-// *****************************************************************************
-bool LittleC::func_ret(void)
-{
-  // The return expression must be evaluated into a local variable:
-  // nested function calls inside the expression overwrite ret_data
-  // (see call()), so passing ret_data directly as the evaluation
-  // target corrupts partially evaluated results like f(n-1) + f(n-2).
-  data_type data = ret_data;
-  // Get return value, if any(including comma operator)
-  bool result = eval_exp(data, true);
-  // Copy evaluated value to the return data
-  ret_data = data;
   // Return result
   return result;
 }
 
 // *****************************************************************************
-// ***   Push a local variable   ***********************************************
+// ***   Private: CompilePass   ************************************************
 // *****************************************************************************
-bool LittleC::local_push(LittleC::var_type i)
+// * One pass over the program. PASS_LOCATE: locate is the bytecode address on
+// * input and the text position on output, the result is true if found.
+bool LittleC::CompilePass(uint8_t pass, uint32_t& locate)
 {
-  bool result = true;
-
-  if(lvartos >= NUM_VARS)
+  // Compiler state
+  Ctx c;
+  c.pass = pass;
+  c.locate = locate;
+  // First token
+  bool result = Next(c);
+  // Signatures of all functions, so they can be called before definition
+  if(result && (pass == PASS_COMPILE)) result = PreScanFunctions(c);
+  // Index of main() for the entry call
+  uint32_t main_idx = 0u;
+  if(result && (pass == PASS_COMPILE))
   {
-    result = sntx_err(TOO_MANY_LVARS);
-  }
-  else
-  {
-    var_stack[lvartos] = i;
-    lvartos++;
-  }
-
-  return result;
-}
-
-// *****************************************************************************
-// ***   Pop index into local variable stack   *********************************
-// *****************************************************************************
-bool LittleC::func_pop(int &param)
-{
-  bool result = true;
-
-  functos--;
-  if(functos < 0)              result = sntx_err(RET_NOCALL);
-  else if(functos >= NUM_FUNC) result = sntx_err(NEST_FUNC);
-  else param = call_stack[functos];
-
-  return result;
-}
-
-// *****************************************************************************
-// ***   Push index of local variable stack   **********************************
-// *****************************************************************************
-bool LittleC::func_push(int i)
-{
-  bool result = true;
-  if(functos >= NUM_FUNC)
-  {
-    result = sntx_err(NEST_FUNC);
-  }
-  else
-  {
-    call_stack[functos] = i;
-    functos++;
-  }
-  return result;
-}
-
-// *****************************************************************************
-// ***   Find the index of a variable   ****************************************
-// *****************************************************************************
-int LittleC::get_var_index(char* var_name)
-{
-  int result = -1;
-
-  // First, see if it's a local variable
-  for(int i = lvartos - 1; i >= 0; i--)
-  {
-    // Skip local variables of caller functions: if the index fell below
-    // the base of the current frame but is still above the globals, jump
-    // to the top global. Checking this before the name comparison also
-    // covers an empty frame (function with no parameters and no locals
-    // yet), where the scan would otherwise start inside the caller's
-    // locals and leak the caller's scope.
-    if((functos > 0) && (i < call_stack[functos - 1]) && (i >= gvar_index))
+    // Find main()
+    while((main_idx < functions_cnt) && !NameIs(functions[main_idx].name, "main")) main_idx++;
+    // CalculateRequiredSize() found it, so it is there unless the text changed
+    if(main_idx == functions_cnt)
     {
-      i = gvar_index - 1;
-      if(i < 0) break; // No global variables to check
+      SetError(ERR_CHANGED, NO_POS);
+      result = false;
     }
-    if(!strcomp(var_stack[i].name, var_name))
+  }
+  // Address 0: call main(), drop the result, stop
+  if(result) result = EmitOp(c, OP_CALL, 1, (uint8_t)main_idx);
+  if(result) result = Emit(c, 0u);
+  if(result) result = EmitOp(c, OP_POP, -1);
+  if(result) result = EmitOp(c, OP_HALT, 0);
+  // Top level declarations
+  while(result && (c.tok != TK_END))
+  {
+    result = TopDeclaration(c);
+  }
+  // main() is required
+  if(result && !c.main_found)
+  {
+    SetError(ERR_NO_MAIN, NO_POS);
+    result = false;
+  }
+  // Without #private every global is public
+  if(c.globals < c.public_globals) c.public_globals = c.globals;
+  // Results of the pass
+  if(pass == PASS_PRESCAN)
+  {
+    if(result)
     {
-      result = i;
+      // Counts
+      code_size = c.here;
+      globals_cnt = c.globals;
+      functions_cnt = c.funcs;
+      // Globals the host sees
+      public_cnt = c.public_globals;
+      // Stack: outside functions plus every frame once - no call chain without
+      // recursion has a function twice. #recursion_depth adds that many frames
+      // of the largest function. At least the table of locals the compiler
+      // keeps there.
+      uint32_t slots = (uint32_t)c.top_max + c.frame_sum + c.recursion_depth * c.frame_max;
+      stack_size = slots * sizeof(int);
+      if(stack_size < c.scope_max * sizeof(Local)) stack_size = c.scope_max * sizeof(Local);
+      stack_size = Align4(stack_size);
+      // Whole buffer
+      required_size = globals_cnt * sizeof(int) + Align4(functions_cnt * sizeof(Function)) +
+                      Align4(globals_cnt * sizeof(Global)) + Align4(code_size) + stack_size;
+    }
+  }
+  else if(pass == PASS_COMPILE)
+  {
+    // Everything must match the count: the text could have changed
+    if(result && ((c.here != code_size) || (c.globals != globals_cnt) || (c.funcs != functions_cnt)))
+    {
+      SetError(ERR_CHANGED, NO_POS);
+      result = false;
+    }
+  }
+  else
+  {
+    // Position of the instruction
+    locate = c.locate_pos;
+    result = c.located;
+  }
+  // Return result
+  return result;
+}
+
+// *****************************************************************************
+// ***   Private: PreScanFunctions   *******************************************
+// *****************************************************************************
+// * Records name, return type and parameter count of every function, then
+// * puts the tokenizer back to the start
+bool LittleC::PreScanFunctions(Ctx& c)
+{
+  bool result = true;
+  uint32_t count = 0u;
+  while(result && (c.tok != TK_END))
+  {
+    // Directive: '#', its name and its number, checked by the count pass
+    if(c.tok == TK_HASH)
+    {
+      result = Next(c);
+      if(result) result = Next(c);
+      if(result && (c.tok == TK_NUMBER)) result = Next(c);
+    }
+    else
+    {
+      // Type
+      uint8_t type = T_VOID;
+      if(c.tok == TK_INT) type = T_INT;
+      if(c.tok == TK_CHAR) type = T_CHAR;
+      if((c.tok == TK_INT) || (c.tok == TK_CHAR) || (c.tok == TK_VOID)) result = Next(c);
+      // Name
+      uint32_t name = c.tok_start;
+      if(result && (c.tok != TK_IDENT)) result = Error(c, ERR_TYPE);
+      if(result) result = Next(c);
+      // Function
+      if(result && (c.tok == TK_LPAREN))
+      {
+        // Name must be new
+        bool dup = (Builtin(name) != BUILTINS_CNT);
+        for(uint32_t i = 0u; i < host_cnt; i++) if(NameIs(name, host[i].name)) dup = true;
+        for(uint32_t i = 0u; i < count; i++) if(NameEq(name, functions[i].name)) dup = true;
+        if(dup) result = Error(c, ERR_DUP_FUNC);
+        // Table has room for what CalculateRequiredSize() counted
+        if(result && (count >= functions_cnt))
+        {
+          SetError(ERR_CHANGED, NO_POS);
+          result = false;
+        }
+        // Parameters: one name each
+        uint32_t args = 0u;
+        if(result) result = Next(c);
+        while(result && (c.tok != TK_RPAREN) && (c.tok != TK_END))
+        {
+          if(c.tok == TK_IDENT) args++;
+          result = Next(c);
+        }
+        if(result) result = Expect(c, TK_RPAREN, ERR_PAREN);
+        // Record it
+        if(result)
+        {
+          functions[count].name = (Addr)name;
+          functions[count].addr = (Addr)NO_ADDR;
+          functions[count].type = type;
+          functions[count].args = (uint8_t)args;
+          functions[count].frame = 0u;
+          count++;
+        }
+        // Skip the body
+        if(result && (c.tok != TK_LBRACE)) result = Error(c, ERR_SYNTAX);
+        uint32_t depth = 0u;
+        do
+        {
+          if(c.tok == TK_LBRACE) depth++;
+          if(c.tok == TK_RBRACE) depth--;
+          if(c.tok == TK_END) result = Error(c, ERR_BRACES);
+          if(result) result = Next(c);
+        }
+        while(result && (depth > 0u));
+      }
+      else
+      {
+        // Global declaration: skip to its semicolon
+        while(result && (c.tok != TK_SEMI) && (c.tok != TK_END)) result = Next(c);
+        if(result) result = Expect(c, TK_SEMI, ERR_SEMI);
+      }
+    }
+  }
+  // Back to the start
+  if(result)
+  {
+    c.pos = 0u;
+    result = Next(c);
+  }
+  // Return result
+  return result;
+}
+
+// *****************************************************************************
+// ***   Private: TopDeclaration   *********************************************
+// *****************************************************************************
+bool LittleC::TopDeclaration(Ctx& c)
+{
+  bool result = true;
+  if(c.tok == TK_HASH)
+  {
+    result = Directive(c);
+  }
+  else
+  {
+    // Type, none means void
+    uint8_t type = T_VOID;
+    bool has_type = false;
+    if((c.tok == TK_INT) || (c.tok == TK_CHAR) || (c.tok == TK_VOID))
+    {
+      if(c.tok == TK_INT) type = T_INT;
+      if(c.tok == TK_CHAR) type = T_CHAR;
+      has_type = true;
+      result = Next(c);
+    }
+    // Name
+    if(result && (c.tok != TK_IDENT)) result = Error(c, has_type ? ERR_SYNTAX : ERR_TYPE);
+    uint32_t name = c.tok_start;
+    if(result) result = Next(c);
+    // Function or global
+    if(result)
+    {
+      if(c.tok == TK_LPAREN) result = FunctionDefinition(c, type, name);
+      else if(type == T_VOID) result = Error(c, ERR_TYPE);
+      else result = GlobalDeclaration(c, type, name);
+    }
+  }
+  // Return result
+  return result;
+}
+
+// *****************************************************************************
+// ***   Private: Directive   **************************************************
+// *****************************************************************************
+// * #recursion_depth N or #private, alone on its line. Repeated: the largest
+// * depth and the first #private count.
+bool LittleC::Directive(Ctx& c)
+{
+  // Name after '#'
+  bool result = Next(c);
+  uint32_t name = c.tok_start;
+  if(result && (c.tok != TK_IDENT)) result = Error(c, ERR_DIRECTIVE);
+  if(result && NameIs(name, "private"))
+  {
+    // Globals declared so far are the ones the host sees
+    if(c.globals < c.public_globals) c.public_globals = c.globals;
+    result = Next(c);
+  }
+  else if(result && NameIs(name, "recursion_depth"))
+  {
+    // Frames of the largest function reserved for recursion
+    result = Next(c);
+    // Reported after the name: what follows may be on the next line
+    if(result && ((c.tok != TK_NUMBER) || ((uint32_t)c.value > RECURSION_DEPTH_MAX)))
+    {
+      if(c.pass != PASS_LOCATE) SetError(ERR_DEPTH, c.prev_end);
+      result = false;
+    }
+    if(result && ((uint32_t)c.value > c.recursion_depth)) c.recursion_depth = (uint32_t)c.value;
+    if(result) result = Next(c);
+  }
+  else if(result)
+  {
+    result = Error(c, ERR_DIRECTIVE);
+  }
+  // Nothing else on its line
+  if(result) result = OwnLine(c);
+  // Return result
+  return result;
+}
+
+// *****************************************************************************
+// ***   Private: OwnLine   ****************************************************
+// *****************************************************************************
+// * The current token is on a later line than the previous one, or the end
+bool LittleC::OwnLine(Ctx& c)
+{
+  bool result = (c.tok == TK_END);
+  for(uint32_t i = c.prev_end; (i < c.tok_start) && !result; i++)
+  {
+    if((At(i) == '\n') || (At(i) == '\r')) result = true;
+  }
+  // Reported at the end of the directive
+  if(!result && (c.pass != PASS_LOCATE)) SetError(ERR_DIR_LINE, c.prev_end);
+  // Return result
+  return result;
+}
+
+// *****************************************************************************
+// ***   Private: GlobalDeclaration   ******************************************
+// *****************************************************************************
+// * Each global gets its initializer: value, store, stop
+bool LittleC::GlobalDeclaration(Ctx& c, uint8_t type, uint32_t name)
+{
+  bool result = true;
+  bool more = true;
+  while(result && more)
+  {
+    // Name must be new
+    if(c.pass == PASS_COMPILE)
+    {
+      bool dup = false;
+      for(uint32_t i = 0u; i < c.globals; i++) if(NameEq(name, globals_tab[i].name)) dup = true;
+      for(uint32_t i = 0u; i < functions_cnt; i++) if(NameEq(name, functions[i].name)) dup = true;
+      if(dup) result = Error(c, ERR_DUP_VAR);
+      // Table has room for what CalculateRequiredSize() counted
+      if(result && (c.globals >= globals_cnt))
+      {
+        SetError(ERR_CHANGED, NO_POS);
+        result = false;
+      }
+    }
+    // Index must fit an operand
+    if(result && (c.globals > MAX_INDEX)) result = Error(c, ERR_GLOBALS);
+    uint32_t idx = c.globals;
+    // Record it: visible from its own initializer on, like in C
+    if(result)
+    {
+      if(c.pass == PASS_COMPILE)
+      {
+        globals_tab[idx].name = (Addr)name;
+        globals_tab[idx].init = (Addr)c.here;
+        globals_tab[idx].type = type;
+      }
+      c.globals++;
+    }
+    // Initializer or zero
+    if(result && (c.tok == TK_ASSIGN))
+    {
+      uint8_t t = T_VOID;
+      result = Next(c);
+      if(result) result = Expr(c, PREC_ASSIGN, t);
+      if(result) result = Numeric(c, t);
+    }
+    else if(result)
+    {
+      result = EmitPush(c, 0);
+    }
+    // Store and stop
+    if(result) result = EmitOp(c, (type == T_CHAR) ? OP_STGC : OP_STG, 0, (uint8_t)idx);
+    if(result) result = EmitOp(c, OP_HALT, 0);
+    // Each initializer runs on an empty stack
+    c.depth = 0;
+    // Next one
+    if(result && (c.tok == TK_COMMA))
+    {
+      result = Next(c);
+      name = c.tok_start;
+      if(result && (c.tok != TK_IDENT)) result = Error(c, ERR_SYNTAX);
+      if(result) result = Next(c);
+    }
+    else
+    {
+      more = false;
+    }
+  }
+  // Semicolon
+  if(result) result = Expect(c, TK_SEMI, ERR_SEMI);
+  // Return result
+  return result;
+}
+
+// *****************************************************************************
+// ***   Private: FunctionDefinition   *****************************************
+// *****************************************************************************
+bool LittleC::FunctionDefinition(Ctx& c, uint8_t type, uint32_t name)
+{
+  bool result = true;
+  // main()
+  bool is_main = NameIs(name, "main");
+  if(is_main && c.main_found) result = Error(c, ERR_DUP_FUNC);
+  if(is_main) c.main_found = true;
+  // Index must fit an operand
+  if(result && (c.funcs > MAX_INDEX)) result = Error(c, ERR_FUNCTIONS);
+  // Address: same order as PreScanFunctions() found them
+  if(result && (c.pass == PASS_COMPILE)) functions[c.funcs].addr = (Addr)c.here;
+  c.funcs++;
+  // New function
+  c.in_func = true;
+  c.func_type = type;
+  c.is_main = is_main;
+  c.params = 0u;
+  c.locals = 0u;
+  c.locals_max = 0u;
+  c.scope = 0u;
+  c.block_scope = 0u;
+  c.depth = 0;
+  c.depth_max = 0;
+  // Parameters
+  uint32_t char_params = 0u;
+  if(result) result = Next(c);
+  if(result && (c.tok == TK_VOID))
+  {
+    // f(void)
+    result = Next(c);
+  }
+  else
+  {
+    bool more = (c.tok != TK_RPAREN);
+    while(result && more)
+    {
+      // Type
+      uint8_t ptype = (c.tok == TK_CHAR) ? T_CHAR : T_INT;
+      if((c.tok != TK_INT) && (c.tok != TK_CHAR)) result = Error(c, ERR_TYPE);
+      if(result) result = Next(c);
+      // Name
+      uint32_t pname = c.tok_start;
+      if(result && ((c.tok != TK_IDENT) || (c.params >= MAX_PARAMS))) result = Error(c, ERR_PARAM);
+      // Record it in the table of locals
+      if(result && (c.pass == PASS_COMPILE))
+      {
+        Local* table = (Local*)stack;
+        for(uint32_t i = 0u; i < c.scope; i++) if(NameEq(pname, table[i].name)) result = Error(c, ERR_DUP_VAR);
+        if(result && ((c.scope + 1u) * sizeof(Local) > stack_size))
+        {
+          SetError(ERR_CHANGED, NO_POS);
+          result = false;
+        }
+        if(result)
+        {
+          table[c.scope].name = (Addr)pname;
+          table[c.scope].type = ptype;
+          table[c.scope].slot = (uint8_t)c.params;
+        }
+      }
+      if(result)
+      {
+        if(ptype == T_CHAR) char_params |= (1u << c.params);
+        c.params++;
+        c.scope++;
+        if(c.scope > c.scope_max) c.scope_max = c.scope;
+        result = Next(c);
+      }
+      // Next one
+      if(result && (c.tok == TK_COMMA)) result = Next(c);
+      else more = false;
+    }
+  }
+  // main() takes no parameters
+  if(result && is_main && (c.params != 0u)) result = Error(c, ERR_PARAM);
+  if(result) result = Expect(c, TK_RPAREN, ERR_PAREN);
+  // Reserve locals: count is known at the end
+  uint32_t enter = c.here;
+  if(result) result = EmitOp(c, OP_ENTER, 0, 0u);
+  // char parameters are truncated by the function
+  for(uint32_t i = 0u; result && (i < c.params); i++)
+  {
+    if((char_params & (1u << i)) != 0u) result = EmitOp(c, OP_CHL, 0, (uint8_t)i);
+  }
+  // Body
+  if(result && (c.tok != TK_LBRACE)) result = Error(c, ERR_SYNTAX);
+  if(result) result = Block(c);
+  // Falling off the end returns 0
+  if(result) result = EmitPush(c, 0);
+  if(result) result = EmitOp(c, OP_RET, -1, (uint8_t)c.params);
+  // Number of locals
+  if(result && (c.pass == PASS_COMPILE)) code[enter + 1u] = (uint8_t)c.locals_max;
+  // Frame: parameters, header, locals, temporaries; the call checks it fits
+  uint32_t frame = c.params + FRAME_HEADER + c.locals_max + (uint32_t)c.depth_max;
+  if(result && (frame > 0xFFFFu)) result = Error(c, ERR_FUNC_BIG);
+  if(result && (c.pass == PASS_COMPILE)) functions[c.funcs - 1u].frame = (uint16_t)frame;
+  c.frame_sum += frame;
+  if(frame > c.frame_max) c.frame_max = frame;
+  // Out of the function
+  c.in_func = false;
+  c.scope = 0u;
+  c.depth = 0;
+  // Return result
+  return result;
+}
+
+// *****************************************************************************
+// ***   Private: Block   ******************************************************
+// *****************************************************************************
+bool LittleC::Block(Ctx& c)
+{
+  // Scope of the block
+  uint32_t block_scope = c.block_scope;
+  uint32_t scope = c.scope;
+  uint32_t locals = c.locals;
+  c.block_scope = c.scope;
+  // '{'
+  bool result = Next(c);
+  // Statements up to '}'
+  while(result && (c.tok != TK_RBRACE))
+  {
+    if(c.tok == TK_END) result = Error(c, ERR_BRACES);
+    else result = Statement(c);
+  }
+  // '}'
+  if(result) result = Next(c);
+  // Locals of the block are gone
+  c.block_scope = block_scope;
+  c.scope = scope;
+  c.locals = locals;
+  // Return result
+  return result;
+}
+
+// *****************************************************************************
+// ***   Private: Statement   **************************************************
+// *****************************************************************************
+bool LittleC::Statement(Ctx& c)
+{
+  // Nesting
+  bool result = Enter(c);
+  if(result) result = StatementBody(c);
+  c.nest--;
+  // Return result
+  return result;
+}
+
+// *****************************************************************************
+// ***   Private: StatementBody   **********************************************
+// *****************************************************************************
+bool LittleC::StatementBody(Ctx& c)
+{
+  bool result = true;
+  switch(c.tok)
+  {
+    case TK_LBRACE:
+      result = Block(c);
+      break;
+    case TK_SEMI:
+      result = Next(c);
+      break;
+    case TK_HASH:
+      result = Error(c, ERR_DIR_FUNC);
+      break;
+    case TK_INT:
+    case TK_CHAR:
+      result = LocalDeclaration(c);
+      break;
+    case TK_IF:
+      result = IfStatement(c);
+      break;
+    case TK_WHILE:
+      result = WhileStatement(c);
+      break;
+    case TK_DO:
+      result = DoStatement(c);
+      break;
+    case TK_FOR:
+      result = ForStatement(c);
+      break;
+    case TK_SWITCH:
+      result = SwitchStatement(c);
+      break;
+    case TK_CASE:
+    case TK_DEFAULT:
+      result = CaseLabel(c);
+      break;
+    case TK_BREAK:
+    case TK_CONTINUE:
+      result = JumpStatement(c);
+      break;
+    case TK_RETURN:
+      result = ReturnStatement(c);
+      break;
+    default:
+    {
+      // Expression: any value but a string or fixed-point, dropped
+      uint8_t type = T_VOID;
+      result = Expr(c, PREC_COMMA, type);
+      if(result && (type != T_VOID) && !IsNumeric(type)) result = Error(c, ERR_MISMATCH);
+      if(result) result = EmitOp(c, OP_POP, -1);
+      if(result) result = Expect(c, TK_SEMI, ERR_SEMI);
       break;
     }
   }
-
+  // Return result
   return result;
 }
 
 // *****************************************************************************
-// ***   Assign a value to a variable   ****************************************
+// ***   Private: LocalDeclaration   *******************************************
 // *****************************************************************************
-bool LittleC::assign_var_by_index(int var_index, data_type data)
+bool LittleC::LocalDeclaration(Ctx& c)
 {
-  bool result = true;
-
-  // Check variable index
-  if((var_index >= 0) && (var_index < NUM_VARS))
+  // Type
+  uint8_t type = (c.tok == TK_CHAR) ? T_CHAR : T_INT;
+  bool result = Next(c);
+  bool more = true;
+  while(result && more)
   {
-    if(var_stack[var_index].data.type == CHAR) var_stack[var_index].data.value = (char)data.value;
-    else if(var_stack[var_index].data.type == INT) var_stack[var_index].data.value = (int)data.value;
-    else var_stack[var_index].data.value = data.value;
-  }
-  else
-  {
-    result = sntx_err(NOT_VAR); // Variable not found
-  }
-
-  return result;
-}
-
-// *****************************************************************************
-// ***   Assign a value to a variable   ****************************************
-// *****************************************************************************
-bool LittleC::assign_var(char *var_name, data_type data)
-{
-  // Get variable index and assign the value by it
-  return assign_var_by_index(get_var_index(var_name), data);
-}
-
-// *****************************************************************************
-// ***   Find the value of a variable   ****************************************
-// *****************************************************************************
-bool LittleC::find_var_by_index(int var_index, data_type& data)
-{
-  bool result = true;
-
-  // Check variable index
-  if((var_index >= 0) && (var_index < NUM_VARS))
-  {
-    data = var_stack[var_index].data;
-    result = true;
-  }
-  else
-  {
-    result = sntx_err(NOT_VAR); // Variable not found
-  }
-
-  return result;
-}
-
-// *****************************************************************************
-// ***   Find value of variable   **********************************************
-// *****************************************************************************
-bool LittleC::find_var(char* var_name, data_type& data)
-{
-  // Get variable index and read the value by it
-  return find_var_by_index(get_var_index(var_name), data);
-}
-
-// *****************************************************************************
-// ***   Determine if an identifier is a variable.            ******************
-// ***   Return true if variable is found; false otherwise.   ******************
-// *****************************************************************************
-bool LittleC::is_var(char *var_name)
-{
-  return (get_var_index(var_name) != -1);
-}
-
-// *****************************************************************************
-// ***   Execute an if statement   *********************************************
-// *****************************************************************************
-bool LittleC::exec_if(void)
-{
-  bool result = true;
-
-  // Data type to evaluate condition
-  data_type cond;
-  // Evaluate condition(including comma operator)
-  result = eval_exp(cond, true);
-
-  if(result)
-  {
-    // is true so process target of IF
-    if(cond.value)
+    // Name
+    uint32_t name = c.tok_start;
+    if(c.tok != TK_IDENT) result = Error(c, ERR_SYNTAX);
+    // Slot must fit an operand
+    uint32_t slot = c.params + FRAME_HEADER + c.locals;
+    if(result && (slot > MAX_INDEX)) result = Error(c, ERR_LOCALS);
+    // Record it in the table of locals: new in its block
+    if(result && (c.pass == PASS_COMPILE))
     {
-      result = interp_block();
-    }
-    else // otherwise skip around IF block and process the ELSE, if present
-    {
-      // Clear tok: the condition lookahead may have left a stale keyword
-      // (e.g. RETURN if the skipped statement is 'return x;') which would
-      // falsely trigger find_eob()'s RETURN preservation.
-      tok = UNDEFTOK;
-      result = find_eob(); // find start of next line
-      if(result) result = get_token();
-
+      Local* table = (Local*)stack;
+      for(uint32_t i = c.block_scope; i < c.scope; i++) if(NameEq(name, table[i].name)) result = Error(c, ERR_DUP_VAR);
+      if(result && ((c.scope + 1u) * sizeof(Local) > stack_size))
+      {
+        SetError(ERR_CHANGED, NO_POS);
+        result = false;
+      }
       if(result)
       {
-        if(tok != ELSE)
+        table[c.scope].name = (Addr)name;
+        table[c.scope].type = type;
+        table[c.scope].slot = (uint8_t)slot;
+      }
+    }
+    if(result)
+    {
+      c.scope++;
+      if(c.scope > c.scope_max) c.scope_max = c.scope;
+      c.locals++;
+      if(c.locals > c.locals_max) c.locals_max = c.locals;
+      result = Next(c);
+    }
+    // Initializer or zero
+    if(result && (c.tok == TK_ASSIGN))
+    {
+      uint8_t t = T_VOID;
+      result = Next(c);
+      if(result) result = Expr(c, PREC_ASSIGN, t);
+      if(result) result = Numeric(c, t);
+      if(result) result = EmitOp(c, (type == T_CHAR) ? OP_STLC : OP_STL, 0, (uint8_t)slot);
+      if(result) result = EmitOp(c, OP_POP, -1);
+    }
+    else if(result)
+    {
+      result = EmitOp(c, OP_ZL, 0, (uint8_t)slot);
+    }
+    // Next one
+    if(result && (c.tok == TK_COMMA)) result = Next(c);
+    else more = false;
+  }
+  // Semicolon
+  if(result) result = Expect(c, TK_SEMI, ERR_SEMI);
+  // Return result
+  return result;
+}
+
+// *****************************************************************************
+// ***   Private: IfStatement   ************************************************
+// *****************************************************************************
+bool LittleC::IfStatement(Ctx& c)
+{
+  uint8_t type = T_VOID;
+  uint32_t else_chain = NO_ADDR;
+  uint32_t end_chain = NO_ADDR;
+  // Condition
+  bool result = Next(c);
+  if(result) result = Expect(c, TK_LPAREN, ERR_PAREN);
+  if(result) result = Expr(c, PREC_COMMA, type);
+  if(result) result = Numeric(c, type);
+  if(result) result = Expect(c, TK_RPAREN, ERR_PAREN);
+  if(result) result = EmitJump(c, OP_JZ, -1, else_chain);
+  // Then
+  if(result) result = Statement(c);
+  // Else
+  if(result && (c.tok == TK_ELSE))
+  {
+    result = EmitJump(c, OP_JMP, 0, end_chain);
+    Patch(c, else_chain, c.here);
+    if(result) result = Next(c);
+    if(result) result = Statement(c);
+    Patch(c, end_chain, c.here);
+  }
+  else
+  {
+    Patch(c, else_chain, c.here);
+  }
+  // Return result
+  return result;
+}
+
+// *****************************************************************************
+// ***   Private: WhileStatement   *********************************************
+// *****************************************************************************
+bool LittleC::WhileStatement(Ctx& c)
+{
+  uint8_t type = T_VOID;
+  // Loop: continue goes back to the condition
+  Breakable b;
+  b.prev = c.brk;
+  b.loop_start = c.here;
+  // Condition
+  bool result = Next(c);
+  if(result) result = Expect(c, TK_LPAREN, ERR_PAREN);
+  if(result) result = Expr(c, PREC_COMMA, type);
+  if(result) result = Numeric(c, type);
+  if(result) result = Expect(c, TK_RPAREN, ERR_PAREN);
+  if(result) result = EmitJump(c, OP_JZ, -1, b.breaks);
+  // Body
+  c.brk = &b;
+  if(result) result = Statement(c);
+  c.brk = b.prev;
+  // Back to the condition
+  if(result) result = EmitOp(c, OP_JMP, 0);
+  if(result) result = EmitAddr(c, b.loop_start);
+  // End
+  Patch(c, b.breaks, c.here);
+  // Return result
+  return result;
+}
+
+// *****************************************************************************
+// ***   Private: DoStatement   ************************************************
+// *****************************************************************************
+bool LittleC::DoStatement(Ctx& c)
+{
+  uint8_t type = T_VOID;
+  // Loop: continue goes forward to the condition
+  Breakable b;
+  b.prev = c.brk;
+  uint32_t start = c.here;
+  // Body
+  bool result = Next(c);
+  c.brk = &b;
+  if(result) result = Statement(c);
+  c.brk = b.prev;
+  // Condition
+  if(result) result = Expect(c, TK_WHILE, ERR_WHILE);
+  Patch(c, b.continues, c.here);
+  if(result) result = Expect(c, TK_LPAREN, ERR_PAREN);
+  if(result) result = Expr(c, PREC_COMMA, type);
+  if(result) result = Numeric(c, type);
+  if(result) result = Expect(c, TK_RPAREN, ERR_PAREN);
+  // Back to the body while true
+  if(result) result = EmitOp(c, OP_JNZ, -1);
+  if(result) result = EmitAddr(c, start);
+  if(result) result = Expect(c, TK_SEMI, ERR_SEMI);
+  // End
+  Patch(c, b.breaks, c.here);
+  // Return result
+  return result;
+}
+
+// *****************************************************************************
+// ***   Private: ForStatement   ***********************************************
+// *****************************************************************************
+// * The increment is skipped and compiled after the body: the tokenizer goes
+// * back to it and then returns past the body
+bool LittleC::ForStatement(Ctx& c)
+{
+  uint8_t type = T_VOID;
+  // Scope of a declaration in the initialization
+  uint32_t block_scope = c.block_scope;
+  uint32_t scope = c.scope;
+  uint32_t locals = c.locals;
+  c.block_scope = c.scope;
+  // Loop: continue goes forward to the increment
+  Breakable b;
+  b.prev = c.brk;
+  // Initialization
+  bool result = Next(c);
+  if(result) result = Expect(c, TK_LPAREN, ERR_PAREN);
+  if(result && ((c.tok == TK_INT) || (c.tok == TK_CHAR)))
+  {
+    // Declaration takes its semicolon
+    result = LocalDeclaration(c);
+  }
+  else if(result)
+  {
+    if(c.tok != TK_SEMI)
+    {
+      result = Expr(c, PREC_COMMA, type);
+      if(result && (type != T_VOID) && !IsNumeric(type)) result = Error(c, ERR_MISMATCH);
+      if(result) result = EmitOp(c, OP_POP, -1);
+    }
+    if(result) result = Expect(c, TK_SEMI, ERR_SEMI);
+  }
+  // Condition
+  uint32_t start = c.here;
+  if(result && (c.tok != TK_SEMI))
+  {
+    result = Expr(c, PREC_COMMA, type);
+    if(result) result = Numeric(c, type);
+    if(result) result = EmitJump(c, OP_JZ, -1, b.breaks);
+  }
+  if(result) result = Expect(c, TK_SEMI, ERR_SEMI);
+  // Skip the increment up to its ')'
+  uint32_t incr = c.tok_start;
+  uint32_t parens = 0u;
+  while(result && !((c.tok == TK_RPAREN) && (parens == 0u)))
+  {
+    if(c.tok == TK_END) result = Error(c, ERR_PAREN);
+    if(c.tok == TK_LPAREN) parens++;
+    if(c.tok == TK_RPAREN) parens--;
+    if(result) result = Next(c);
+  }
+  if(result) result = Next(c);
+  // Body
+  c.brk = &b;
+  if(result) result = Statement(c);
+  c.brk = b.prev;
+  // Increment
+  Patch(c, b.continues, c.here);
+  uint32_t after = c.tok_start;
+  uint32_t prev_end = c.prev_end;
+  if(result)
+  {
+    c.pos = incr;
+    result = Next(c);
+  }
+  if(result && (c.tok != TK_RPAREN))
+  {
+    result = Expr(c, PREC_COMMA, type);
+    if(result && (type != T_VOID) && !IsNumeric(type)) result = Error(c, ERR_MISMATCH);
+    if(result) result = EmitOp(c, OP_POP, -1);
+  }
+  if(result && (c.tok != TK_RPAREN)) result = Error(c, ERR_PAREN);
+  // Back to the condition
+  if(result) result = EmitOp(c, OP_JMP, 0);
+  if(result) result = EmitAddr(c, start);
+  // Tokenizer back past the body
+  if(result)
+  {
+    c.pos = after;
+    result = Next(c);
+    c.prev_end = prev_end;
+  }
+  // End
+  Patch(c, b.breaks, c.here);
+  // Locals of the loop are gone
+  c.block_scope = block_scope;
+  c.scope = scope;
+  c.locals = locals;
+  // Return result
+  return result;
+}
+
+// *****************************************************************************
+// ***   Private: SwitchStatement   ********************************************
+// *****************************************************************************
+// * The value stays on the stack during the body. Each case label tests it
+// * and jumps to the next test if it doesn't match; code falling into a label
+// * jumps over its test.
+bool LittleC::SwitchStatement(Ctx& c)
+{
+  uint8_t type = T_VOID;
+  Breakable b;
+  b.prev = c.brk;
+  b.is_switch = true;
+  // Value
+  bool result = Next(c);
+  if(result) result = Expect(c, TK_LPAREN, ERR_PAREN);
+  if(result) result = Expr(c, PREC_COMMA, type);
+  if(result) result = Numeric(c, type);
+  if(result) result = Expect(c, TK_RPAREN, ERR_PAREN);
+  // To the first test
+  if(result) result = EmitJump(c, OP_JMP, 0, b.tests);
+  // Body
+  c.brk = &b;
+  if(result) result = Statement(c);
+  c.brk = b.prev;
+  // End of the body
+  if(result) result = EmitJump(c, OP_JMP, 0, b.breaks);
+  // No case matched: default or end
+  Patch(c, b.tests, c.here);
+  if(result && (b.default_addr != NO_ADDR))
+  {
+    result = EmitOp(c, OP_JMP, 0);
+    if(result) result = EmitAddr(c, b.default_addr);
+  }
+  // End: drop the value
+  Patch(c, b.breaks, c.here);
+  if(result) result = EmitOp(c, OP_POP, -1);
+  // Return result
+  return result;
+}
+
+// *****************************************************************************
+// ***   Private: CaseLabel   **************************************************
+// *****************************************************************************
+bool LittleC::CaseLabel(Ctx& c)
+{
+  bool result = true;
+  // Innermost switch
+  Breakable* b = c.brk;
+  while((b != nullptr) && !b->is_switch) b = b->prev;
+  if(b == nullptr) result = Error(c, ERR_CASE);
+  // default:
+  if(result && (c.tok == TK_DEFAULT))
+  {
+    result = Next(c);
+    if(result && (b->default_addr != NO_ADDR)) result = Error(c, ERR_DUP_CASE);
+    if(result) result = Expect(c, TK_COLON, ERR_COLON);
+    if(result) b->default_addr = c.here;
+  }
+  else if(result)
+  {
+    // Value
+    int value = 0;
+    result = Next(c);
+    if(result) result = ConstExpr(c, PREC_COND, value);
+    // Value must be new: walk the tests emitted so far
+    if(result && (c.pass == PASS_COMPILE))
+    {
+      uint32_t addr = b->first_case;
+      for(uint32_t i = 0u; result && (i < b->cases); i++)
+      {
+        if(ReadInt(&code[addr + 1u]) == value) result = Error(c, ERR_DUP_CASE);
+        addr = ReadAddr(&code[addr + 5u]);
+      }
+    }
+    if(result) result = Expect(c, TK_COLON, ERR_COLON);
+    // Code falling into the label jumps over the test
+    uint32_t skip = NO_ADDR;
+    if(result) result = EmitJump(c, OP_JMP, 0, skip);
+    // Previous test jumps here when it doesn't match
+    Patch(c, b->tests, c.here);
+    b->tests = NO_ADDR;
+    if(b->cases == 0u) b->first_case = c.here;
+    // Test
+    if(result) result = EmitOp(c, OP_CASENE, 0);
+    for(uint32_t i = 0u; result && (i < 4u); i++)
+    {
+      int32_t v = value;
+      uint8_t bytes[4u];
+      memcpy(bytes, &v, sizeof(bytes));
+      result = Emit(c, bytes[i]);
+    }
+    if(result)
+    {
+      b->tests = c.here;
+      result = EmitAddr(c, NO_ADDR);
+    }
+    Patch(c, skip, c.here);
+    b->cases++;
+  }
+  // Return result
+  return result;
+}
+
+// *****************************************************************************
+// ***   Private: JumpStatement   **********************************************
+// *****************************************************************************
+bool LittleC::JumpStatement(Ctx& c)
+{
+  bool result = true;
+  if(c.tok == TK_BREAK)
+  {
+    // To the end of the innermost loop or switch
+    if(c.brk == nullptr) result = Error(c, ERR_BREAK);
+    if(result) result = EmitJump(c, OP_JMP, 0, c.brk->breaks);
+  }
+  else
+  {
+    // Innermost loop: drop the values of the switches in between
+    Breakable* b = c.brk;
+    int depth = c.depth;
+    while(result && (b != nullptr) && b->is_switch)
+    {
+      result = EmitOp(c, OP_POP, -1);
+      b = b->prev;
+    }
+    if(result && (b == nullptr)) result = Error(c, ERR_CONTINUE);
+    // Back to the condition or forward to the increment
+    if(result && (b->loop_start != NO_ADDR))
+    {
+      result = EmitOp(c, OP_JMP, 0);
+      if(result) result = EmitAddr(c, b->loop_start);
+    }
+    else if(result)
+    {
+      result = EmitJump(c, OP_JMP, 0, b->continues);
+    }
+    // Code after it sees the values as before
+    c.depth = depth;
+  }
+  if(result) result = Next(c);
+  if(result) result = Expect(c, TK_SEMI, ERR_SEMI);
+  // Return result
+  return result;
+}
+
+// *****************************************************************************
+// ***   Private: ReturnStatement   ********************************************
+// *****************************************************************************
+bool LittleC::ReturnStatement(Ctx& c)
+{
+  uint8_t type = T_VOID;
+  bool result = Next(c);
+  if(result && (c.tok == TK_SEMI))
+  {
+    // No value: 0
+    result = EmitPush(c, 0);
+  }
+  else if(result)
+  {
+    // Value: not in a void function, but main() may return one(it is ignored)
+    if((c.func_type == T_VOID) && !c.is_main) result = Error(c, ERR_VOID_RETURN);
+    if(result) result = Expr(c, PREC_COMMA, type);
+    if(result) result = Numeric(c, type);
+    if(result && (c.func_type == T_CHAR)) result = EmitOp(c, OP_CHR, 0);
+  }
+  if(result) result = EmitOp(c, OP_RET, -1, (uint8_t)c.params);
+  if(result) result = Expect(c, TK_SEMI, ERR_SEMI);
+  // Return result
+  return result;
+}
+
+// *****************************************************************************
+// ***   Private: Expr   *******************************************************
+// *****************************************************************************
+// * Precedence climbing: an operand, then binary operators binding at least
+// * as tight as min_prec
+bool LittleC::Expr(Ctx& c, uint8_t min_prec, uint8_t& type)
+{
+  // Nesting
+  bool result = Enter(c);
+  // Left operand
+  if(result) result = Unary(c, min_prec, type);
+  // Operators
+  while(result && (c.tok >= TK_COMMA) && (c.tok <= TK_PERCENT) && (OPERATORS[c.tok - TK_COMMA].prec >= min_prec))
+  {
+    uint8_t tok = c.tok;
+    uint8_t prec = OPERATORS[tok - TK_COMMA].prec;
+    uint8_t op = OPERATORS[tok - TK_COMMA].op;
+    if(prec == PREC_ASSIGN)
+    {
+      // A variable takes its assignment itself: here the left isn't one
+      result = Error(c, ERR_NOT_VAR);
+    }
+    else if(tok == TK_COMMA)
+    {
+      // Left value is dropped
+      if((type != T_VOID) && !IsNumeric(type)) result = Error(c, ERR_MISMATCH);
+      if(result) result = EmitOp(c, OP_POP, -1);
+      if(result) result = Next(c);
+      if(result) result = Expr(c, prec + 1u, type);
+    }
+    else if(tok == TK_QUESTION)
+    {
+      result = Conditional(c, type);
+    }
+    else if((tok == TK_AND) || (tok == TK_OR))
+    {
+      // Short circuit: left decides alone if it is 0 for && or not 0 for ||
+      uint8_t rtype = T_VOID;
+      uint32_t chain = NO_ADDR;
+      result = Numeric(c, type);
+      if(result) result = EmitJump(c, op, -1, chain);
+      if(result) result = Next(c);
+      if(result) result = Expr(c, prec + 1u, rtype);
+      if(result) result = Numeric(c, rtype);
+      if(result) result = EmitOp(c, OP_BOOL, 0);
+      Patch(c, chain, c.here);
+      type = T_INT;
+    }
+    else
+    {
+      // Arithmetic and comparison: left associative
+      uint8_t rtype = T_VOID;
+      result = Numeric(c, type);
+      if(result) result = Next(c);
+      if(result) result = Expr(c, prec + 1u, rtype);
+      if(result) result = Numeric(c, rtype);
+      if(result) result = EmitOp(c, op, -1);
+      type = T_INT;
+    }
+  }
+  c.nest--;
+  // Return result
+  return result;
+}
+
+// *****************************************************************************
+// ***   Private: Conditional   ************************************************
+// *****************************************************************************
+// * cond ? a : b, the condition is compiled already
+bool LittleC::Conditional(Ctx& c, uint8_t& type)
+{
+  uint8_t t1 = T_VOID;
+  uint8_t t2 = T_VOID;
+  uint32_t else_chain = NO_ADDR;
+  uint32_t end_chain = NO_ADDR;
+  // Condition
+  bool result = Numeric(c, type);
+  if(result) result = EmitJump(c, OP_JZ, -1, else_chain);
+  // First branch: any expression
+  if(result) result = Next(c);
+  if(result) result = Expr(c, PREC_COMMA, t1);
+  if(result) result = Expect(c, TK_COLON, ERR_COLON);
+  if(result) result = EmitJump(c, OP_JMP, 0, end_chain);
+  // Second branch: right associative, its value replaces the first one's
+  Patch(c, else_chain, c.here);
+  c.depth--;
+  if(result) result = Expr(c, PREC_COND, t2);
+  Patch(c, end_chain, c.here);
+  // Types of the branches must match
+  if(result)
+  {
+    if(IsNumeric(t1) && IsNumeric(t2)) type = ((t1 == T_CHAR) && (t2 == T_CHAR)) ? T_CHAR : T_INT;
+    else if(t1 == t2) type = t1;
+    else if((t1 == T_VOID) || (t2 == T_VOID)) result = Error(c, ERR_VOID);
+    else result = Error(c, ERR_MISMATCH);
+  }
+  // Return result
+  return result;
+}
+
+// *****************************************************************************
+// ***   Private: Unary   ******************************************************
+// *****************************************************************************
+bool LittleC::Unary(Ctx& c, uint8_t min_prec, uint8_t& type)
+{
+  // Nesting: a prefix operator recurses, an operand doesn't
+  bool prefix = (c.tok == TK_MINUS) || (c.tok == TK_PLUS) || (c.tok == TK_NOT);
+  bool result = prefix ? Enter(c) : true;
+  if(result)
+  {
+    uint8_t tok = c.tok;
+    if(tok == TK_MINUS)
+    {
+      result = Next(c);
+      if(result && (c.tok == TK_NUMBER))
+      {
+        // Negative constant
+        result = EmitPush(c, Wrap(0u - (uint32_t)c.value));
+        if(result) result = Next(c);
+      }
+      else
+      {
+        if(result) result = Unary(c, PREC_UNARY, type);
+        if(result) result = Numeric(c, type);
+        if(result) result = EmitOp(c, OP_NEG, 0);
+      }
+      type = T_INT;
+    }
+    else if((tok == TK_PLUS) || (tok == TK_NOT))
+    {
+      result = Next(c);
+      if(result) result = Unary(c, PREC_UNARY, type);
+      if(result) result = Numeric(c, type);
+      if(result && (tok == TK_NOT)) result = EmitOp(c, OP_NOT, 0);
+      type = T_INT;
+    }
+    else if((tok == TK_INC) || (tok == TK_DEC))
+    {
+      // Prefix ++/--: a variable
+      result = Next(c);
+      uint32_t name = c.tok_start;
+      if(result && (c.tok != TK_IDENT)) result = Error(c, ERR_NOT_VAR);
+      if(result) result = Next(c);
+      bool global = false;
+      uint32_t idx = 0u;
+      if(result) result = FindVariable(c, name, global, type, idx);
+      uint8_t flags = (uint8_t)((global ? INC_GLOBAL : 0u) | ((type == T_CHAR) ? INC_CHAR : 0u) | ((tok == TK_DEC) ? INC_DEC : 0u));
+      if(result) result = EmitOp(c, OP_INC, 1, flags);
+      if(result) result = Emit(c, (uint8_t)idx);
+    }
+    else
+    {
+      result = Primary(c, min_prec, type);
+    }
+  }
+  if(prefix) c.nest--;
+  // Return result
+  return result;
+}
+
+// *****************************************************************************
+// ***   Private: Primary   ****************************************************
+// *****************************************************************************
+bool LittleC::Primary(Ctx& c, uint8_t min_prec, uint8_t& type)
+{
+  bool result = true;
+  switch(c.tok)
+  {
+    case TK_NUMBER:
+      type = T_INT;
+      result = EmitPush(c, c.value);
+      if(result) result = Next(c);
+      break;
+    case TK_CHARCONST:
+      type = T_CHAR;
+      result = EmitPush(c, c.value);
+      if(result) result = Next(c);
+      break;
+    case TK_STRING:
+      // Value is the text offset of the literal
+      type = T_STR;
+      result = EmitOp(c, OP_PUSHS, 1);
+      if(result) result = EmitAddr(c, c.tok_start);
+      if(result) result = Next(c);
+      break;
+    case TK_LPAREN:
+      result = Next(c);
+      if(result) result = Expr(c, PREC_COMMA, type);
+      if(result) result = Expect(c, TK_RPAREN, ERR_PAREN);
+      break;
+    case TK_IDENT:
+    {
+      uint32_t name = c.tok_start;
+      result = Next(c);
+      if(result && (c.tok == TK_LPAREN)) result = Call(c, name, type);
+      else if(result) result = Variable(c, name, min_prec, type);
+      break;
+    }
+    default:
+      result = Error(c, ERR_SYNTAX);
+      break;
+  }
+  // Return result
+  return result;
+}
+
+// *****************************************************************************
+// ***   Private: Variable   ***************************************************
+// *****************************************************************************
+// * Load, assignment or postfix ++/--. Assignment only if min_prec allows it.
+bool LittleC::Variable(Ctx& c, uint32_t name, uint8_t min_prec, uint8_t& type)
+{
+  bool global = false;
+  uint32_t idx = 0u;
+  bool result = FindVariable(c, name, global, type, idx);
+  uint8_t load = global ? OP_LDG : OP_LDL;
+  uint8_t store = global ? ((type == T_CHAR) ? OP_STGC : OP_STG) : ((type == T_CHAR) ? OP_STLC : OP_STL);
+  if(result && (c.tok >= TK_ASSIGN) && (c.tok <= TK_MOD_ASSIGN) && (min_prec <= PREC_ASSIGN))
+  {
+    // Assignment, compound one loads the variable first
+    uint8_t op = OPERATORS[c.tok - TK_COMMA].op;
+    uint8_t rtype = T_VOID;
+    result = Next(c);
+    if(result && (op != OP_HALT)) result = EmitOp(c, load, 1, (uint8_t)idx);
+    if(result) result = Expr(c, PREC_ASSIGN, rtype);
+    if(result) result = Numeric(c, rtype);
+    if(result && (op != OP_HALT)) result = EmitOp(c, op, -1);
+    if(result) result = EmitOp(c, store, 0, (uint8_t)idx);
+  }
+  else if(result && ((c.tok == TK_INC) || (c.tok == TK_DEC)))
+  {
+    // Postfix ++/--
+    uint8_t flags = (uint8_t)(INC_POST | (global ? INC_GLOBAL : 0u) | ((type == T_CHAR) ? INC_CHAR : 0u) | ((c.tok == TK_DEC) ? INC_DEC : 0u));
+    result = EmitOp(c, OP_INC, 1, flags);
+    if(result) result = Emit(c, (uint8_t)idx);
+    if(result) result = Next(c);
+  }
+  else if(result)
+  {
+    // Value
+    result = EmitOp(c, load, 1, (uint8_t)idx);
+  }
+  // Return result
+  return result;
+}
+
+// *****************************************************************************
+// ***   Private: Call   *******************************************************
+// *****************************************************************************
+bool LittleC::Call(Ctx& c, uint32_t name, uint8_t& type)
+{
+  // Nesting: arguments are expressions inside the call
+  bool result = Enter(c);
+  uint32_t count = 0u;
+  // Built-in, host or user function
+  uint32_t builtin = Builtin(name);
+  uint32_t idx = 0u;
+  while((idx < host_cnt) && !NameIs(name, host[idx].name)) idx++;
+  bool is_host = (builtin == BUILTINS_CNT) && (idx < host_cnt);
+  if(!result)
+  {
+    ; // Too deep
+  }
+  else if(builtin < BUILTINS_CNT)
+  {
+    // Built-in: its row tells everything
+    uint8_t kind = BUILTINS[builtin].kind;
+    uint8_t op = BUILTINS[builtin].op;
+    type = BUILTINS[builtin].type;
+    result = Arguments(c, kind, count);
+    if(result && (BUILTINS[builtin].args != ANY_ARGS) && ((int)count != BUILTINS[builtin].args)) result = Error(c, ERR_PARAM);
+    // Arguments are replaced by the result; typed ones take two slots each
+    if(result && (op != NO_OP) && (kind == ARGS_TYPED)) result = EmitOp(c, op, 1 - 2 * (int)count, (uint8_t)count);
+    else if(result && (op != NO_OP)) result = EmitOp(c, op, 1 - (int)count);
+  }
+  else if(is_host)
+  {
+    // Host function: its description tells the arguments and the result. A
+    // string can't be a result: the host can't make one.
+    const HostFunctionDesc& f = host[idx];
+    bool valid = (f.kind <= ARGS_STRING) && (f.type != T_STR) && (f.type <= T_FP9);
+    type = f.type;
+    if(!valid) result = Error(c, ERR_PARAM);
+    if(result) result = Arguments(c, f.kind, count);
+    if(result && (f.args != ANY_ARGS) && ((int)count != f.args)) result = Error(c, ERR_PARAM);
+    if(result && (idx > MAX_INDEX)) result = Error(c, ERR_HOSTS);
+    // Arguments are replaced by the result; typed ones take two slots each
+    int slots = (f.kind == ARGS_TYPED) ? 2 * (int)count : (int)count;
+    if(result) result = EmitOp(c, OP_CALLH, 1 - slots, (uint8_t)idx);
+    if(result) result = Emit(c, (uint8_t)count);
+  }
+  else
+  {
+    // User function: known only when compiling
+    type = T_INT;
+    idx = 0u;
+    if(c.pass == PASS_COMPILE)
+    {
+      while((idx < functions_cnt) && !NameEq(name, functions[idx].name)) idx++;
+      if(idx == functions_cnt) result = Error(c, ERR_FUNC_UNDEF);
+      else type = functions[idx].type;
+    }
+    if(result) result = Arguments(c, ARGS_VALUES, count);
+    if(result && (c.pass == PASS_COMPILE) && (count != functions[idx].args)) result = Error(c, ERR_PARAM);
+    if(result) result = EmitOp(c, OP_CALL, 1 - (int)count, (uint8_t)idx);
+    if(result) result = Emit(c, (uint8_t)count);
+  }
+  c.nest--;
+  // Return result
+  return result;
+}
+
+// *****************************************************************************
+// ***   Private: Arguments   **************************************************
+// *****************************************************************************
+// * Arguments up to ')', counted. ARGS_TYPED: each value is followed by its
+// * type, so print() knows how to print it.
+bool LittleC::Arguments(Ctx& c, uint8_t kind, uint32_t& count)
+{
+  count = 0u;
+  bool result = Next(c);
+  bool more = result && (c.tok != TK_RPAREN);
+  while(result && more)
+  {
+    uint8_t type = T_VOID;
+    result = Expr(c, PREC_ASSIGN, type);
+    if(result && (kind == ARGS_VALUES))
+    {
+      result = Numeric(c, type);
+    }
+    else if(result && (kind == ARGS_STRING))
+    {
+      if(type != T_STR) result = Error(c, ERR_PARAM);
+    }
+    else if(result)
+    {
+      if(type == T_VOID) result = Error(c, ERR_VOID);
+      if(result) result = EmitPush(c, type);
+    }
+    // Count must fit an operand
+    count++;
+    if(result && (count > MAX_INDEX)) result = Error(c, ERR_TOO_MANY);
+    if(result && (c.tok == TK_COMMA)) result = Next(c);
+    else more = false;
+  }
+  if(result) result = Expect(c, TK_RPAREN, ERR_PAREN);
+  // Return result
+  return result;
+}
+
+// *****************************************************************************
+// ***   Private: ConstExpr   **************************************************
+// *****************************************************************************
+// * Constant expression of a case label: numbers, character constants and
+// * operators, evaluated by the compiler
+bool LittleC::ConstExpr(Ctx& c, uint8_t min_prec, int& value)
+{
+  // Nesting
+  bool result = Enter(c);
+  // Operand
+  if(result)
+  {
+    uint8_t tok = c.tok;
+    if((tok == TK_MINUS) || (tok == TK_PLUS) || (tok == TK_NOT))
+    {
+      result = Next(c);
+      if(result) result = ConstExpr(c, PREC_UNARY, value);
+      if(tok == TK_MINUS) value = Wrap(0u - (uint32_t)value);
+      if(tok == TK_NOT) value = (value == 0);
+    }
+    else if(tok == TK_LPAREN)
+    {
+      result = Next(c);
+      if(result) result = ConstExpr(c, PREC_COND, value);
+      if(result) result = Expect(c, TK_RPAREN, ERR_PAREN);
+    }
+    else if((tok == TK_NUMBER) || (tok == TK_CHARCONST))
+    {
+      value = c.value;
+      result = Next(c);
+    }
+    else
+    {
+      result = Error(c, ERR_SYNTAX);
+    }
+  }
+  // Operators: no comma and no assignment
+  while(result && (c.tok >= TK_QUESTION) && (c.tok <= TK_PERCENT) && (OPERATORS[c.tok - TK_COMMA].prec >= min_prec))
+  {
+    uint8_t tok = c.tok;
+    uint8_t prec = OPERATORS[tok - TK_COMMA].prec;
+    int right = 0;
+    result = Next(c);
+    if(tok == TK_QUESTION)
+    {
+      int other = 0;
+      if(result) result = ConstExpr(c, PREC_COND, right);
+      if(result) result = Expect(c, TK_COLON, ERR_COLON);
+      if(result) result = ConstExpr(c, PREC_COND, other);
+      value = (value != 0) ? right : other;
+    }
+    else
+    {
+      if(result) result = ConstExpr(c, prec + 1u, right);
+      if(result && !Calc(OPERATORS[tok - TK_COMMA].op, value, right, value)) result = Error(c, ERR_DIV_ZERO);
+    }
+  }
+  c.nest--;
+  // Return result
+  return result;
+}
+
+// *****************************************************************************
+// ***   Private: FindVariable   ***********************************************
+// *****************************************************************************
+// * Locals first, innermost first, then globals. Counting doesn't know names:
+// * every size is the same, so any answer will do.
+bool LittleC::FindVariable(Ctx& c, uint32_t name, bool& global, uint8_t& type, uint32_t& index)
+{
+  bool result = true;
+  global = true;
+  type = T_INT;
+  index = 0u;
+  if(c.pass == PASS_COMPILE)
+  {
+    bool found = false;
+    // Locals
+    Local* table = (Local*)stack;
+    for(uint32_t i = c.scope; (i > 0u) && !found; i--)
+    {
+      if(NameEq(name, table[i - 1u].name))
+      {
+        global = false;
+        type = table[i - 1u].type;
+        index = table[i - 1u].slot;
+        found = true;
+      }
+    }
+    // Globals declared so far
+    for(uint32_t i = c.globals; (i > 0u) && !found; i--)
+    {
+      if(NameEq(name, globals_tab[i - 1u].name))
+      {
+        type = globals_tab[i - 1u].type;
+        index = i - 1u;
+        found = true;
+      }
+    }
+    if(!found) result = Error(c, ERR_NOT_VAR);
+  }
+  // Return result
+  return result;
+}
+
+// *****************************************************************************
+// ***   Private: Numeric   ****************************************************
+// *****************************************************************************
+// * Value must be int or char
+bool LittleC::Numeric(Ctx& c, uint8_t type)
+{
+  bool result = true;
+  if(type == T_VOID) result = Error(c, ERR_VOID);
+  else if(!IsNumeric(type)) result = Error(c, ERR_MISMATCH);
+  else result = true;
+  // Return result
+  return result;
+}
+
+// *****************************************************************************
+// ***   Private: Expect   *****************************************************
+// *****************************************************************************
+bool LittleC::Expect(Ctx& c, uint8_t tok, const char* error)
+{
+  bool result = true;
+  if(c.tok == tok) result = Next(c);
+  else result = Error(c, error);
+  // Return result
+  return result;
+}
+
+// *****************************************************************************
+// ***   Private: Enter   ******************************************************
+// *****************************************************************************
+// * One more level of nesting, the caller decrements c.nest when done
+bool LittleC::Enter(Ctx& c)
+{
+  bool result = true;
+  c.nest++;
+  if(c.nest > LITTLEC_NEST_DEPTH_MAX) result = Error(c, ERR_NEST);
+  // Return result
+  return result;
+}
+
+// *****************************************************************************
+// ***   Private: Builtin   ****************************************************
+// *****************************************************************************
+uint32_t LittleC::Builtin(uint32_t name)
+{
+  // Index in BUILTINS, BUILTINS_CNT - not a built-in
+  uint32_t result = 0u;
+  while((result < BUILTINS_CNT) && !NameIs(name, BUILTINS[result].name)) result++;
+  // Return result
+  return result;
+}
+
+// *****************************************************************************
+// ***   Private: Emit   *******************************************************
+// *****************************************************************************
+// * One byte of bytecode. PASS_LOCATE stops at the address it looks for.
+bool LittleC::Emit(Ctx& c, uint8_t byte)
+{
+  bool result = true;
+  if((c.pass == PASS_LOCATE) && (c.here == c.locate))
+  {
+    // Found: the previous token is where the instruction comes from
+    c.located = true;
+    c.locate_pos = c.prev_end;
+    result = false;
+  }
+  else if(c.here >= NO_ADDR)
+  {
+    result = Error(c, ERR_COMPILED);
+  }
+  else if((c.pass == PASS_COMPILE) && (c.here >= code_size))
+  {
+    // Text changed after CalculateRequiredSize()
+    SetError(ERR_CHANGED, NO_POS);
+    result = false;
+  }
+  else
+  {
+    if(c.pass == PASS_COMPILE) code[c.here] = byte;
+    c.here++;
+  }
+  // Return result
+  return result;
+}
+
+// *****************************************************************************
+// ***   Private: EmitOp   *****************************************************
+// *****************************************************************************
+// * Opcode and its effect on the expression stack
+bool LittleC::EmitOp(Ctx& c, uint8_t op, int effect)
+{
+  bool result = Emit(c, op);
+  // Depth and the most of it
+  c.depth += effect;
+  if(c.in_func)
+  {
+    if(c.depth > c.depth_max) c.depth_max = c.depth;
+  }
+  else
+  {
+    if(c.depth > c.top_max) c.top_max = c.depth;
+  }
+  // Return result
+  return result;
+}
+
+// *****************************************************************************
+// ***   Private: EmitOp   *****************************************************
+// *****************************************************************************
+// * Opcode with an 8 bit operand
+bool LittleC::EmitOp(Ctx& c, uint8_t op, int effect, uint8_t operand)
+{
+  bool result = EmitOp(c, op, effect);
+  if(result) result = Emit(c, operand);
+  // Return result
+  return result;
+}
+
+// *****************************************************************************
+// ***   Private: EmitAddr   ***************************************************
+// *****************************************************************************
+bool LittleC::EmitAddr(Ctx& c, uint32_t addr)
+{
+  // Bytes of the address
+  Addr value = (Addr)addr;
+  uint8_t bytes[sizeof(Addr)];
+  memcpy(bytes, &value, sizeof(bytes));
+  // Emit them
+  bool result = true;
+  for(uint32_t i = 0u; result && (i < sizeof(Addr)); i++) result = Emit(c, bytes[i]);
+  // Return result
+  return result;
+}
+
+// *****************************************************************************
+// ***   Private: EmitJump   ***************************************************
+// *****************************************************************************
+// * Forward jump: its operand links to the previous jump of the chain until
+// * Patch() writes the target into all of them
+bool LittleC::EmitJump(Ctx& c, uint8_t op, int effect, uint32_t& chain)
+{
+  bool result = EmitOp(c, op, effect);
+  uint32_t pos = c.here;
+  if(result) result = EmitAddr(c, chain);
+  if(result) chain = pos;
+  // Return result
+  return result;
+}
+
+// *****************************************************************************
+// ***   Private: EmitPush   ***************************************************
+// *****************************************************************************
+// * Constant in the smallest form
+bool LittleC::EmitPush(Ctx& c, int value)
+{
+  bool result = true;
+  if((value >= -128) && (value <= 127))
+  {
+    result = EmitOp(c, OP_PUSH8, 1, (uint8_t)(value & 0xFF));
+  }
+  else
+  {
+    // 16 or 32 bits
+    uint32_t size = ((value >= -32768) && (value <= 32767)) ? 2u : 4u;
+    uint8_t bytes[4u];
+    if(size == 2u)
+    {
+      int16_t v = (int16_t)value;
+      memcpy(bytes, &v, sizeof(v));
+    }
+    else
+    {
+      int32_t v = value;
+      memcpy(bytes, &v, sizeof(v));
+    }
+    result = EmitOp(c, (size == 2u) ? OP_PUSH16 : OP_PUSH32, 1);
+    for(uint32_t i = 0u; result && (i < size); i++) result = Emit(c, bytes[i]);
+  }
+  // Return result
+  return result;
+}
+
+// *****************************************************************************
+// ***   Private: Patch   ******************************************************
+// *****************************************************************************
+// * Writes target into every jump of the chain
+void LittleC::Patch(Ctx& c, uint32_t chain, uint32_t target)
+{
+  if(c.pass == PASS_COMPILE)
+  {
+    Addr value = (Addr)target;
+    // Operands are inside the bytecode written so far
+    while((chain != NO_ADDR) && (chain + sizeof(Addr) <= c.here))
+    {
+      uint32_t next = ReadAddr(&code[chain]);
+      memcpy(&code[chain], &value, sizeof(value));
+      chain = next;
+    }
+  }
+}
+
+// *****************************************************************************
+// ***   Private: Next   *******************************************************
+// *****************************************************************************
+// * Next token
+bool LittleC::Next(Ctx& c)
+{
+  bool result = true;
+  c.prev_end = c.pos;
+  uint32_t pos = c.pos;
+  // Skip blanks and comments
+  bool skip = true;
+  while(skip)
+  {
+    char ch = At(pos);
+    if((ch == ' ') || (ch == '\t') || (ch == '\n') || (ch == '\r'))
+    {
+      pos++;
+    }
+    else if((ch == '/') && (At(pos + 1u) == '/'))
+    {
+      // To the end of the line
+      while((At(pos) != '\0') && (At(pos) != '\n') && (At(pos) != '\r')) pos++;
+    }
+    else if((ch == '/') && (At(pos + 1u) == '*'))
+    {
+      // To "*/"
+      uint32_t start = pos;
+      pos += 2u;
+      while((At(pos) != '\0') && !((At(pos) == '*') && (At(pos + 1u) == '/'))) pos++;
+      if(At(pos) == '\0')
+      {
+        c.pos = start + 2u;
+        SetError(ERR_COMMENT, c.pos);
+        result = false;
+        skip = false;
+      }
+      else
+      {
+        pos += 2u;
+      }
+    }
+    else
+    {
+      skip = false;
+    }
+  }
+  // Token
+  if(result)
+  {
+    c.tok_start = pos;
+    char ch = At(pos);
+    if(ch == '\0')
+    {
+      c.tok = TK_END;
+      c.pos = pos;
+    }
+    else if(IsDigit(ch))
+    {
+      result = Number(c);
+    }
+    else if(IsNameChar(ch))
+    {
+      // Name or keyword: keywords start with a lowercase letter
+      c.tok = TK_IDENT;
+      c.pos = pos + NameLen(pos);
+      for(uint32_t i = 0u; (i < sizeof(KEYWORDS) / sizeof(KEYWORDS[0])) && (ch >= 'a'); i++)
+      {
+        if((KEYWORDS[i][0] == ch) && NameIs(pos, KEYWORDS[i])) c.tok = (uint8_t)(TK_VOID + i);
+      }
+    }
+    else if((ch == '\'') || (ch == '"'))
+    {
+      result = Literal(c, ch);
+    }
+    else
+    {
+      // Operator: the longest one
+      char ch2 = At(pos + 1u);
+      uint8_t tok = TK_END;
+      uint32_t len = 1u;
+      const char* error = nullptr;
+      switch(ch)
+      {
+        case '+': if(ch2 == '+') tok = TK_INC; else if(ch2 == '=') tok = TK_ADD_ASSIGN; else tok = TK_PLUS; break;
+        case '-': if(ch2 == '-') tok = TK_DEC; else if(ch2 == '=') tok = TK_SUB_ASSIGN; else tok = TK_MINUS; break;
+        case '*': tok = (ch2 == '=') ? TK_MUL_ASSIGN : TK_STAR; break;
+        case '/': tok = (ch2 == '=') ? TK_DIV_ASSIGN : TK_SLASH; break;
+        case '%': tok = (ch2 == '=') ? TK_MOD_ASSIGN : TK_PERCENT; break;
+        case '=': tok = (ch2 == '=') ? TK_EQ : TK_ASSIGN; break;
+        case '!': tok = (ch2 == '=') ? TK_NE : TK_NOT; break;
+        case '<': if(ch2 == '<') error = ERR_BIT_OP; else tok = (ch2 == '=') ? TK_LE : TK_LT; break;
+        case '>': if(ch2 == '>') error = ERR_BIT_OP; else tok = (ch2 == '=') ? TK_GE : TK_GT; break;
+        case '&': if(ch2 == '&') tok = TK_AND; else error = ERR_BIT_OP; break;
+        case '|': if(ch2 == '|') tok = TK_OR; else error = ERR_BIT_OP; break;
+        case '^': error = ERR_BIT_OP; break;
+        case '~': error = ERR_BIT_OP; break;
+        case '?': tok = TK_QUESTION; break;
+        case ':': tok = TK_COLON; break;
+        case ',': tok = TK_COMMA; break;
+        case '(': tok = TK_LPAREN; break;
+        case ')': tok = TK_RPAREN; break;
+        case '{': tok = TK_LBRACE; break;
+        case '}': tok = TK_RBRACE; break;
+        case ';': tok = TK_SEMI; break;
+        case '#':
         {
-          putback();  // restore token if no ELSE is present
-          // The lookahead token was returned to the stream, so clear tok:
-          // a keyword like RETURN, BREAK or CONTINUE must not be seen by
-          // the exit condition of the enclosing interp_block() before the
-          // statement is actually interpreted.
-          tok = UNDEFTOK;
+          // Only blanks before it on its line
+          tok = TK_HASH;
+          uint32_t i = pos;
+          while((i > 0u) && ((At(i - 1u) == ' ') || (At(i - 1u) == '\t'))) i--;
+          if((i > 0u) && (At(i - 1u) != '\n') && (At(i - 1u) != '\r')) error = ERR_DIR_LINE;
+          break;
+        }
+        default: error = ERR_SYNTAX; break;
+      }
+      // Two character operators
+      if((tok == TK_INC) || (tok == TK_DEC) || ((tok >= TK_ADD_ASSIGN) && (tok <= TK_MOD_ASSIGN)) ||
+         (tok == TK_EQ) || (tok == TK_NE) || (tok == TK_LE) || (tok == TK_GE) || (tok == TK_AND) || (tok == TK_OR))
+      {
+        len = 2u;
+      }
+      c.pos = pos + len;
+      if(error != nullptr)
+      {
+        SetError(error, c.pos);
+        result = false;
+      }
+      c.tok = tok;
+    }
+  }
+  // Return result
+  return result;
+}
+
+// *****************************************************************************
+// ***   Private: Number   *****************************************************
+// *****************************************************************************
+// * Decimal or hexadecimal(0x) number, a leading zero is still decimal
+bool LittleC::Number(Ctx& c)
+{
+  bool result = true;
+  uint32_t pos = c.tok_start;
+  uint32_t value = 0u;
+  bool overflow = false;
+  if((At(pos) == '0') && ((At(pos + 1u) == 'x') || (At(pos + 1u) == 'X')))
+  {
+    // Hexadecimal: at least one digit
+    pos += 2u;
+    uint32_t digits = 0u;
+    bool more = true;
+    while(more)
+    {
+      char ch = At(pos);
+      uint32_t digit = 0u;
+      if(IsDigit(ch)) digit = (uint32_t)(ch - '0');
+      else if((ch >= 'a') && (ch <= 'f')) digit = (uint32_t)(ch - 'a' + 10);
+      else if((ch >= 'A') && (ch <= 'F')) digit = (uint32_t)(ch - 'A' + 10);
+      else more = false;
+      if(more)
+      {
+        if(value > 0x07FFFFFFu) overflow = true;
+        value = value * 16u + digit;
+        digits++;
+        pos++;
+      }
+    }
+    if(digits == 0u) result = false;
+  }
+  else
+  {
+    // Decimal
+    while(IsDigit(At(pos)))
+    {
+      uint32_t digit = (uint32_t)(At(pos) - '0');
+      if(value > (0x7FFFFFFFu - digit) / 10u) overflow = true;
+      value = value * 10u + digit;
+      pos++;
+    }
+  }
+  c.pos = pos;
+  // Must fit int and not run into a name
+  if(result && IsNameChar(At(pos))) result = false;
+  if(!result)
+  {
+    SetError(ERR_SYNTAX, c.pos);
+  }
+  else if(overflow || (value > 0x7FFFFFFFu))
+  {
+    SetError(ERR_NUMBER, c.pos);
+    result = false;
+  }
+  else
+  {
+    c.tok = TK_NUMBER;
+    c.value = (int)value;
+  }
+  // Return result
+  return result;
+}
+
+// *****************************************************************************
+// ***   Private: Literal   ****************************************************
+// *****************************************************************************
+// * Character constant or string literal: checked here, decoded when used
+bool LittleC::Literal(Ctx& c, char quote)
+{
+  bool result = true;
+  const char* error = nullptr;
+  uint32_t pos = c.tok_start + 1u;
+  if(quote == '\'')
+  {
+    // One character or one escape
+    int value = 0;
+    char ch = At(pos);
+    if(ch == '\'') error = ERR_SYNTAX;
+    else if((ch == '\0') || (ch == '\n') || (ch == '\r')) error = ERR_QUOTE;
+    else if(ch == '\\')
+    {
+      if(!Escape(pos, value)) error = ERR_ESCAPE;
+    }
+    else
+    {
+      value = ch;
+      pos++;
+    }
+    if((error == nullptr) && (At(pos) != '\'')) error = ERR_QUOTE;
+    c.tok = TK_CHARCONST;
+    c.value = ToChar(value);
+  }
+  else
+  {
+    // Up to the closing quote on the same line
+    while((error == nullptr) && (At(pos) != '"'))
+    {
+      char ch = At(pos);
+      int value = 0;
+      if((ch == '\0') || (ch == '\n') || (ch == '\r')) error = ERR_QUOTE;
+      else if(ch == '\\')
+      {
+        if(!Escape(pos, value)) error = ERR_ESCAPE;
+      }
+      else pos++;
+    }
+    c.tok = TK_STRING;
+  }
+  // After the closing quote
+  c.pos = pos + 1u;
+  if(error != nullptr)
+  {
+    c.pos = pos;
+    SetError(error, pos);
+    result = false;
+  }
+  // Return result
+  return result;
+}
+
+// *****************************************************************************
+// ***   Private: Escape   *****************************************************
+// *****************************************************************************
+// * pos is at the backslash, it moves past the escape
+bool LittleC::Escape(uint32_t& pos, int& value)
+{
+  bool result = true;
+  switch(At(pos + 1u))
+  {
+    case 'n': value = '\n'; break;
+    case 'r': value = '\r'; break;
+    case 't': value = '\t'; break;
+    case '\\': value = '\\'; break;
+    case '"': value = '"'; break;
+    case '\'': value = '\''; break;
+    default: result = false; break;
+  }
+  if(result) pos += 2u;
+  else pos++;
+  // Return result
+  return result;
+}
+
+// *****************************************************************************
+// ***   Private: At   *********************************************************
+// *****************************************************************************
+// * Character of the text, '\0' past its end
+char LittleC::At(uint32_t pos)
+{
+  return (pos < text_size) ? text[pos] : '\0';
+}
+
+// *****************************************************************************
+// ***   Private: NameLen   ****************************************************
+// *****************************************************************************
+uint32_t LittleC::NameLen(uint32_t pos)
+{
+  uint32_t len = 0u;
+  while(IsNameChar(At(pos + len))) len++;
+  // Return length
+  return len;
+}
+
+// *****************************************************************************
+// ***   Private: NameEq   *****************************************************
+// *****************************************************************************
+// * Two names in the text are the same
+bool LittleC::NameEq(uint32_t a, uint32_t b)
+{
+  // Up to the first difference
+  uint32_t i = 0u;
+  while(IsNameChar(At(a + i)) && (At(a + i) == At(b + i))) i++;
+  // Both names end there
+  return !IsNameChar(At(a + i)) && !IsNameChar(At(b + i));
+}
+
+// *****************************************************************************
+// ***   Private: NameIs   *****************************************************
+// *****************************************************************************
+// * Name in the text is the string
+bool LittleC::NameIs(uint32_t a, const char* str)
+{
+  // Up to the first difference
+  uint32_t i = 0u;
+  while((str[i] != '\0') && (At(a + i) == str[i])) i++;
+  // String and name end there
+  return (str[i] == '\0') && !IsNameChar(At(a + i));
+}
+
+// *****************************************************************************
+// ***   Private: Run   ********************************************************
+// *****************************************************************************
+// * Runs bytecode from pc with the stack at sp and the frame at fp until
+// * OP_HALT. limit: instructions that must not run out(initializers,
+// * resets), it overrides the slice. 0 - the slice decides: when it is used
+// * up the run pauses before the next instruction. false - error.
+bool LittleC::Run(uint32_t pc, int* sp, int* fp, uint32_t slice, uint32_t limit)
+{
+  const char* error = nullptr;
+  uint32_t op_pc = pc;
+  // End of the stack
+  int* end = stack + stack_size / sizeof(int);
+  // Start of a slice in clock ticks
+  uint32_t start = ((clock != nullptr) && (slice != 0u)) ? clock() : 0u;
+  // Instructions until the next check: the limit, the slice or the clock check
+  uint32_t steps = 0u;
+  if(limit != 0u) steps = limit;
+  else if(slice == 0u) steps = NO_LIMIT;
+  else if(clock != nullptr) steps = LITTLEC_CLOCK_CHECK;
+  else steps = slice;
+  // Execution
+  bool run = true;
+  bool pause = false;
+  while(run)
+  {
+    op_pc = pc;
+    // The only check of the budget: when the steps are over, go on, pause
+    // before this instruction or stop
+    if(steps == 0u)
+    {
+      if(limit != 0u)
+      {
+        error = ERR_LIMIT;
+      }
+      else if(slice == 0u)
+      {
+        steps = NO_LIMIT;
+      }
+      // Unsigned difference survives the clock wrapping around
+      else if((clock != nullptr) && ((clock() - start) < slice))
+      {
+        steps = LITTLEC_CLOCK_CHECK;
+      }
+      else
+      {
+        pause = true;
+      }
+      // Nothing more: error or pause
+      if(steps == 0u) break;
+    }
+    steps--;
+    uint8_t op = code[pc];
+    pc++;
+    switch(op)
+    {
+      case OP_HALT:
+        run = false;
+        break;
+      case OP_PUSH8:
+        *sp = ToChar(code[pc]);
+        sp++;
+        pc++;
+        break;
+      case OP_PUSH16:
+      {
+        int16_t v;
+        memcpy(&v, &code[pc], sizeof(v));
+        *sp = v;
+        sp++;
+        pc += 2u;
+        break;
+      }
+      case OP_PUSH32:
+        *sp = ReadInt(&code[pc]);
+        sp++;
+        pc += 4u;
+        break;
+      case OP_PUSHS:
+        *sp = (int)ReadAddr(&code[pc]);
+        sp++;
+        pc += sizeof(Addr);
+        break;
+      case OP_POP:
+        sp--;
+        break;
+      case OP_LDL:
+        *sp = fp[code[pc]];
+        sp++;
+        pc++;
+        break;
+      case OP_LDG:
+        *sp = globals[code[pc]];
+        sp++;
+        pc++;
+        break;
+      case OP_STL:
+        fp[code[pc]] = sp[-1];
+        pc++;
+        break;
+      case OP_STLC:
+        sp[-1] = ToChar(sp[-1]);
+        fp[code[pc]] = sp[-1];
+        pc++;
+        break;
+      case OP_STG:
+        globals[code[pc]] = sp[-1];
+        pc++;
+        break;
+      case OP_STGC:
+        sp[-1] = ToChar(sp[-1]);
+        globals[code[pc]] = sp[-1];
+        pc++;
+        break;
+      case OP_INC:
+      {
+        // Variable
+        uint8_t flags = code[pc];
+        int* var = ((flags & INC_GLOBAL) != 0u) ? &globals[code[pc + 1u]] : &fp[code[pc + 1u]];
+        pc += 2u;
+        // New value
+        int old = *var;
+        int value = Wrap((uint32_t)old + (((flags & INC_DEC) != 0u) ? 0xFFFFFFFFu : 1u));
+        if((flags & INC_CHAR) != 0u) value = ToChar(value);
+        *var = value;
+        // Postfix gives the old value
+        *sp = ((flags & INC_POST) != 0u) ? old : value;
+        sp++;
+        break;
+      }
+      case OP_ZL:
+        fp[code[pc]] = 0;
+        pc++;
+        break;
+      case OP_CHL:
+        fp[code[pc]] = ToChar(fp[code[pc]]);
+        pc++;
+        break;
+      case OP_CHR:
+        sp[-1] = ToChar(sp[-1]);
+        break;
+      case OP_ADD:
+        sp--;
+        sp[-1] = Wrap((uint32_t)sp[-1] + (uint32_t)sp[0]);
+        break;
+      case OP_SUB:
+        sp--;
+        sp[-1] = Wrap((uint32_t)sp[-1] - (uint32_t)sp[0]);
+        break;
+      case OP_MUL:
+        sp--;
+        sp[-1] = Wrap((uint32_t)sp[-1] * (uint32_t)sp[0]);
+        break;
+      case OP_DIV:
+      case OP_MOD:
+        sp--;
+        if(!Calc(op, sp[-1], sp[0], sp[-1]))
+        {
+          error = ERR_DIV_ZERO;
+          run = false;
+        }
+        break;
+      case OP_EQ:
+        sp--;
+        sp[-1] = (sp[-1] == sp[0]);
+        break;
+      case OP_NE:
+        sp--;
+        sp[-1] = (sp[-1] != sp[0]);
+        break;
+      case OP_LT:
+        sp--;
+        sp[-1] = (sp[-1] < sp[0]);
+        break;
+      case OP_LE:
+        sp--;
+        sp[-1] = (sp[-1] <= sp[0]);
+        break;
+      case OP_GT:
+        sp--;
+        sp[-1] = (sp[-1] > sp[0]);
+        break;
+      case OP_GE:
+        sp--;
+        sp[-1] = (sp[-1] >= sp[0]);
+        break;
+      case OP_NEG:
+        sp[-1] = Wrap(0u - (uint32_t)sp[-1]);
+        break;
+      case OP_NOT:
+        sp[-1] = (sp[-1] == 0);
+        break;
+      case OP_BOOL:
+        sp[-1] = (sp[-1] != 0);
+        break;
+      case OP_JMP:
+        pc = ReadAddr(&code[pc]);
+        break;
+      case OP_JZ:
+        sp--;
+        if(*sp == 0) pc = ReadAddr(&code[pc]);
+        else pc += sizeof(Addr);
+        break;
+      case OP_JNZ:
+        sp--;
+        if(*sp != 0) pc = ReadAddr(&code[pc]);
+        else pc += sizeof(Addr);
+        break;
+      case OP_ANDJ:
+        if(sp[-1] == 0)
+        {
+          pc = ReadAddr(&code[pc]);
         }
         else
         {
-          result = interp_block();
+          sp--;
+          pc += sizeof(Addr);
         }
-      }
-    }
-  }
-
-  return result;
-}
-
-// *****************************************************************************
-// ***   Execute a while loop   ************************************************
-// *****************************************************************************
-bool LittleC::exec_while(void)
-{
-  bool result = true;
-
-  // Data type to evaluate condition
-  data_type cond;
-
-  putback();   // put back while
-  const char* temp = prog; // save location of top of while loop
-  result = get_token(); // past while
-  if(tok != WHILE) result = sntx_err(WHILE_EXPECTED, result);
-  if(result) result = eval_exp(cond, true); // check the conditional expression(including comma operator)
-
-  // Only if successful result
-  if(result)
-  {
-    // If condition true - process cycle
-    if(cond.value)
-    {
-      // Save program pointer after eval_exp() in case of break
-      const char* temp_ret = prog;
-      // Process block
-      result = interp_block();  // if true, interpret
-      // If return happened - keep tok == RETURN and let it propagate
-      // to the caller. Program pointer will be restored by call().
-      if(tok == RETURN)
-      {
-        ; // Do nothing - MISRA rule
-      }
-      else if(tok == BREAK) // If break happened
-      {
-        // Restore program pointer to the start of the loop body
-        prog = temp_ret;
-        // Skip the loop body. This also clears tok, so BREAK
-        // does not leak into and terminate the enclosing block.
-        if(result) result = find_eob();
-      }
-      else
-      {
-        // Normal completion or continue: clear tok so a leaked
-        // CONTINUE does not terminate the enclosing block.
-        tok = UNDEFTOK;
-        prog = temp;  // loop back to top
-      }
-    }
-    else // otherwise, skip around loop
-    {
-      // Clear tok: the condition lookahead may have left a stale keyword
-      // (e.g. RETURN for 'while(x) return 1;') which would falsely trigger
-      // find_eob()'s RETURN preservation and terminate the function.
-      tok = UNDEFTOK;
-      result = find_eob();
-    }
-  }
- 
-  return result;
-}
-
-// *****************************************************************************
-// ***   Execute a do loop   ***************************************************
-// *****************************************************************************
-bool LittleC::exec_do(void)
-{
-  bool result = true;
-  // Continue flag for break the cycle in case of break or return
-  bool cont = true;
-
-  putback();
-  const char* temp = prog;  // save location of top of do loop
-
-  result = get_token(); // get start of loop
-  if(result) result = interp_block(); // interpret loop
-  // If return happened - keep tok == RETURN and let it propagate to the
-  // caller without evaluating the loop condition. Program pointer will
-  // be restored by call(). Scanning for WHILE with get_token() would
-  // destroy tok and downgrade the return to a break.
-  if(result)
-  {
-    if(tok == RETURN)
-    {
-      ; // Do nothing - MISRA rule
-    }
-    else
-    {
-      if((tok == CONTINUE) || (tok == BREAK))
-      {
-        if(tok == BREAK)
+        break;
+      case OP_ORJ:
+        if(sp[-1] != 0)
         {
-          cont = false;
+          sp[-1] = 1;
+          pc = ReadAddr(&code[pc]);
         }
-        // Search end of while cycle
-        while((tok != WHILE) && result)
+        else
         {
-          result = get_token();
-          if(tok == END) result = sntx_err(SYNTAX, result);
+          sp--;
+          pc += sizeof(Addr);
         }
-        if(result) putback();
-      }
-      if(result)
+        break;
+      case OP_CASENE:
+        if(sp[-1] != ReadInt(&code[pc])) pc = ReadAddr(&code[pc + 4u]);
+        else pc += 4u + sizeof(Addr);
+        break;
+      case OP_ENTER:
+        // Locals are zeroed by their declarations
+        sp += code[pc];
+        pc++;
+        break;
+      case OP_CALL:
       {
-        data_type cond; // data type to evaluate condition
-        if(result) result = get_token();
-        if(tok != WHILE) result = sntx_err(WHILE_EXPECTED, result);
-        if(result) result = eval_exp(cond, true); // check the loop condition including comma operator
-        if(cond.value && cont && result) prog = temp; // if true loop; otherwise, continue on
-      }
-    }
-  }
-
-  return result;
-}
-
-// *****************************************************************************
-// ***   Execute a for loop   **************************************************
-// *****************************************************************************
-bool LittleC::exec_for(void)
-{
-  bool result = true;
-  // Data type to evaluate condition
-  data_type cond = {0};
-
-  // Save local var stack index
-  int lvartemp = lvartos;
-
-  // To pass opening '('
-  result = get_token();
-  if(*token != '(') result = sntx_err(PAREN_EXPECTED, result);
-  // To figure out next token type
-  if(result) result = get_token();
-
-  if(result)
-  {
-    // Check token type - if it char or int
-    if((tok == CHAR) || (tok == INT))
-    {
-      // Putback type token
-      putback();
-      // Declare local variable
-      result = decl_local();
-    }
-    else
-    {
-      // Otherwise initialization expression(s)
-      result = eval_exp00(cond);
-    }
-  }
-
-  if(result)
-  {
-    if(*token != ';')
-    {
-      result = sntx_err(SEMI_EXPECTED);
-    }
-    else
-    {
-      const char* temp1 = prog;
-      for(;result;)
-      {
-        result = get_token();
-        if(result) result = eval_exp00(cond);  // check the condition
-        if(result)
+        uint32_t idx = code[pc];
+        uint32_t args = code[pc + 1u];
+        pc += 2u;
+        // Frame of the function from its arguments on must fit the stack
+        if((uint32_t)(end - (sp - args)) < functions[idx].frame)
         {
-          // An empty condition means always true, as in C: for(;;) { ... }
-          // (eval_exp00() returns an empty expression as {VOID, 0})
-          if(cond.type == VOID) cond.value = 1;
-
-          if(*token != ';')
+          error = ERR_STACK;
+          run = false;
+        }
+        else
+        {
+          // Header after the arguments: return address and caller's frame
+          int* frame = sp - args;
+          sp[0] = (int)pc;
+          sp[1] = (int)(fp - stack);
+          sp += FRAME_HEADER;
+          fp = frame;
+          pc = functions[idx].addr;
+        }
+        break;
+      }
+      case OP_CALLH:
+      {
+        const HostFunctionDesc& f = host[code[pc]];
+        uint32_t args = code[pc + 1u];
+        pc += 2u;
+        // Arguments are on the stack, typed ones take two slots each
+        sp -= (f.kind == ARGS_TYPED) ? 2u * args : args;
+        int ret = 0;
+        if(!f.func(host_obj, sp, (int)args, ret))
+        {
+          error = ERR_FAILED;
+          run = false;
+        }
+        // Result by its type
+        if(f.type == T_CHAR) ret = ToChar(ret);
+        if(f.type == T_VOID) ret = 0;
+        *sp = ret;
+        sp++;
+        break;
+      }
+      case OP_RET:
+      {
+        uint32_t args = code[pc];
+        int value = sp[-1];
+        // Header of the frame
+        pc = (uint32_t)fp[args];
+        int* caller = stack + fp[args + 1u];
+        // Arguments are replaced by the value
+        sp = fp;
+        *sp = value;
+        sp++;
+        fp = caller;
+        break;
+      }
+      case OP_PRINT:
+      case OP_PRINTLN:
+      {
+        uint32_t count = code[pc];
+        pc++;
+        // Arguments in order: value, type
+        sp -= 2u * count;
+        bool ok = true;
+        for(uint32_t i = 0u; ok && (i < count); i++)
+        {
+          int value = sp[2u * i];
+          int type = sp[2u * i + 1u];
+          if(type == T_INT) ok = Output("%d", value);
+          else if(type == T_CHAR) ok = Output("%c", value & 0xFF);
+          else if(type == T_STR) ok = PrintString((uint32_t)value);
+          else ok = PrintFixed(value, (uint32_t)(type - T_INT));
+        }
+        if(ok && (op == OP_PRINTLN)) ok = Output("\n");
+        // Void result
+        *sp = 0;
+        sp++;
+        if(!ok)
+        {
+          error = ERR_OUTPUT;
+          run = false;
+        }
+        break;
+      }
+      case OP_PUTS:
+        if(!PrintString((uint32_t)sp[-1]) || !Output("\n"))
+        {
+          error = ERR_OUTPUT;
+          run = false;
+        }
+        // Void result
+        sp[-1] = 0;
+        break;
+      case OP_PUTCH:
+        if(!Output("%c", sp[-1] & 0xFF))
+        {
+          error = ERR_OUTPUT;
+          run = false;
+        }
+        break;
+      case OP_ABS:
+        if(sp[-1] < 0) sp[-1] = Wrap(0u - (uint32_t)sp[-1]);
+        break;
+      case OP_SQRT:
+      {
+        // Integer square root, bit by bit
+        uint32_t value = (sp[-1] > 0) ? (uint32_t)sp[-1] : 0u;
+        uint32_t root = 0u;
+        uint32_t bit = 1u << 30;
+        while(bit > value) bit >>= 2;
+        while(bit != 0u)
+        {
+          if(value >= root + bit)
           {
-            result = sntx_err(SEMI_EXPECTED);
+            value -= root + bit;
+            root = (root >> 1) + bit;
           }
           else
           {
-            const char* temp2 = prog;
-
-            // find the start of the for block
-            int brace = 1;
-            while(brace && result)
-            {
-              result = get_token();
-              if(*token=='(') brace++;
-              if(*token==')') brace--;
-              if(tok == END)
-              {
-                result = sntx_err(PAREN_EXPECTED, result);
-                break;
-              }
-            }
-
-            if(result)
-            {
-              if(cond.value) // if true, interpret
-              {
-                // Save pointer in case of break
-                const char* temp3 = prog;
-                // Process block
-                result = interp_block();
-                // If break happened and result is good
-                if(((tok == BREAK) || (tok == RETURN)) && result)
-                {
-                  // Restore program pointer
-                  prog = temp3;
-                  // Clear condition to end the loop
-                  cond.value = 0;
-                }
-              }
-              // Otherwise, skip around loop - should bot be else to handle break & return !
-              if(!cond.value && result)
-              {
-                result = find_eob();
-                break;
-              }
-            }
-            if(result)
-            {
-              prog = temp2;
-              result = get_token();
-              if(result) result = eval_exp00(cond); // do the increment, or multiple if comma separated
-              prog = temp1;  // loop back to top
-            }
+            root >>= 1;
           }
+          bit >>= 2;
         }
-      }
-    }
-  }
-
-  // Reset the local var stack
-  lvartos = lvartemp;
-
-  return result;
-}
-
-// *****************************************************************************
-// ***   Execute a switch statement   ******************************************
-// *****************************************************************************
-bool LittleC::exec_switch(void)
-{ 
-  bool result = true;
-  data_type sval, cval;
-
-  // Get switch expression
-  result = eval_exp(sval);
-
-  // Since eval_exp() will putback last token - take it again
-  if(result) result = get_token();
-  // Check for start of block
-  if(*token != '{') result = sntx_err(BRACE_EXPECTED, result);
-  // Restore this position to skip the complete switch on break/continue,
-  // including braces left open by an early exit from a nested block.
-  const char* switch_start = nullptr;
-  if(result) switch_start = prog - 1;
-
-  // Save local var stack index
-  int lvartemp = lvartos;
-
-  // Set brace counter
-  int brace = 1;
-
-  // Now, check case statements
-  while(result)
-  {
-    // Find a case statement
-    do
-    {
-      result = get_token();
-      if(*token == '{') brace++;
-      else if(*token == '}') brace--;
-      else ; // Do nothing - MISRA rule
-
-      // Check for program end
-      if((tok == END) || (result == false))
-      {
-        result = sntx_err(SYNTAX, result);
+        sp[-1] = (int)root;
         break;
       }
-    } while(((tok != CASE) && (tok != DEFAULT) && brace) || (brace > 1)); // Ignore case from nested statemets
-
-    // If no matching case found, then skip
-    if(!brace || !result) break;
-
-    // Get value of the case statement
-    if(result)
-    {
-      if(tok == DEFAULT) cval = sval; // Make it match to enter default statement
-      else result = eval_exp(cval);
-    }
-
-    // Read and discard the ':'
-    if(result) result = get_token();
-    if(*token != ':') result = sntx_err(COLON_EXPECTED, result);
-
-    // If values match, then interpret. 
-    if((cval.value == sval.value) && result)
-    {
-      while(result)
-      {
-        result = get_token();
-        if(!result) break;
-        if(tok == END)
+      case OP_MULDIV:
+        sp -= 2;
+        if(sp[1] == 0)
         {
-          result = sntx_err(UNBAL_BRACES);
-          break;
+          error = ERR_DIV_ZERO;
+          run = false;
         }
-        if(*token == '}') break; // consume the switch's own closing brace
-        // Fall-through crosses labels without executing them as statements.
-        if((tok == CASE) || (tok == DEFAULT))
+        else if(!MulDiv(sp[-1], sp[0], sp[1], sp[-1]))
         {
-          if(tok == CASE) result = eval_exp(cval);
-          if(result) result = get_token();
-          if(*token != ':') result = sntx_err(COLON_EXPECTED, result);
-          continue;
+          error = ERR_RANGE;
+          run = false;
         }
-        putback();
-        result = interp_block();
-        // Inspect the control signal before get_token() clears it. Return
-        // unwinds to call(), which restores the caller's source position.
-        if((tok == RETURN) || !result) break;
-        if((tok == BREAK) || (tok == CONTINUE))
+        else
         {
-          char control = tok;
-          prog = switch_start;
-          result = find_eob();
-          // A switch consumes break, but continue belongs to its outer loop.
-          if(result) tok = (control == CONTINUE) ? CONTINUE : UNDEFTOK;
-          break;
+          ; // Nothing to do - MISRA rule
         }
-      }
-      break;
-    }
-
-    if(!result) break;
-  }
-
-  // Reset the local var stack
-  lvartos = lvartemp;
-
-  return result;
-}
-
-// *****************************************************************************
-// ***   Find the end of a block   *********************************************
-// *****************************************************************************
-bool LittleC::find_eob(void)
-{
-  bool result = true;
-  bool ret = false;
-
-  // If current tok is RETURN, we have to preserve it
-  if(tok == RETURN) ret = true;
-
-  int brace = 0;
-  int parenthesis = 0;
-  bool semicolon = false;
-  bool block = false; // Set to true when a block was entered
-
-  while(true)
-  {
-    result = get_token();
-    if(!result) break;
-    if(tok == END)
-    {
-      result = sntx_err(SYNTAX);
-      break;
-    }
-    else if(*token == '(') parenthesis++;
-    else if(*token == ')') parenthesis--;
-    else if(*token == '{') {brace++; block = true;}
-    else if(*token == '}') brace--;
-    else if((*token == ';') && (parenthesis == 0)) semicolon = true; // Semicolon shoudn't be inside() to be count
-    else ; // Do nothing - MISRA rule
-
-    // If semicolon found and we not in braces and not in parenthesis - we found end of the block
-    if(semicolon && (brace == 0) && (parenthesis == 0)) break;
-
-    // If a block was entered and all braces closed - we found end of the
-    // block. This handles empty blocks like {} that contain no semicolon,
-    // which would otherwise make the scan overshoot into the next statement.
-    if(block && (brace == 0) && (parenthesis == 0)) break;
-
-    // Brace count can't be less than 0
-    if(brace < 0)
-    {
-      result = sntx_err(UNBAL_BRACES);
-      break;
-    }
-    // Parenthesis count can't be less than 0
-    if(parenthesis < 0)
-    {
-      result = sntx_err(UNBAL_PARENS);
-      break;
-    }
-  }
-
-  // Restore return tok if needed
-  if(ret && result) tok = RETURN;
-
-  return result;
-}
-
-// *****************************************************************************
-// *****************************************************************************
-// ***   PARSER.cpp   **********************************************************
-// *****************************************************************************
-// *****************************************************************************
-
-// *****************************************************************************
-// ***   Entry point into parser with processing comma operators  **************
-// *****************************************************************************
-bool LittleC::eval_exp(data_type& data, bool evaluate_comma)
-{
-  bool result = get_token();
-  if(result) result = eval_exp00(data, evaluate_comma); // Do not process comma operator
-  if(result) putback(); // return last token read to input stream
-  return result;
-}
-
-// *****************************************************************************
-// ***   Entry point into parser   *********************************************
-// *****************************************************************************
-bool LittleC::eval_exp00(data_type& data, bool evaluate_comma)
-{
-  bool result = true;
-
-  nest_depth++;
-
-  // Limit nesting depth(shared counter with interp_block()): every
-  // parenthesized subexpression recurses through this function on the
-  // native task stack, so a deeply nested expression would overflow it.
-  // Counter is incremented above and decremented at the single exit below,
-  // so it stays balanced on every path including this error.
-  if(nest_depth > NEST_DEPTH_MAX)
-  {
-    result = sntx_err(TOO_DEEP_NESTING);
-  }
-  else if(!*token)
-  {
-    result = sntx_err(NO_EXP);
-  }
-  else if(*token == ';')
-  {
-    // Empty expression
-    data.type = VOID;
-    data.value = 0;
-  }
-  else
-  {
-    result = eval_exp0(data);
-    // Process comma only for expression in () or inside for()
-    while((*token == ',') && evaluate_comma && result)
-    {
-      result = get_token(); // to pass the ','
-      if(result) result = eval_exp0(data);
-    }
-  }
-
-  // Leaving this nesting level
-  nest_depth--;
-
-  return result;
-}
-
-// *****************************************************************************
-// ***   Process an assignment expression   ************************************
-// *****************************************************************************
-bool LittleC::eval_exp0(data_type& data)
-{
-  bool result = true;
-  bool ret = false;
-
-  if(token_type == IDENTIFIER)
-  {
-    // Get index of the variable receiving the assignment instead of a copy of
-    // its name: an index and a pointer cost a few bytes of stack, while a name
-    // copy costs sizeof(token) bytes in every recursion level of the
-    // expression parser, which is the deepest recursion in the interpreter.
-    int var_index = get_var_index(token);
-    if(var_index != -1) // if a var, see if assignment
-    {
-      // Points to the first character of the variable name in the program,
-      // used to restore the token if this is not an assignment
-      const char* var_ptr = token_ptr;
-      // Get token to figure out if it is an assignment operation
-      result = get_token();
-      char op = *token;
-      if(((op == '=') || (op == ADD) || (op == SUB) || (op == MUL) || (op == DIV) || (op == MOD)) && result)
-      {
-        result = find_var_by_index(var_index, data); // get var's value
-        if(result)
+        break;
+      case OP_HYPOT:
+        sp--;
+        if(!Hypot(sp[-1], sp[0], sp[-1]))
         {
-          data_type val = {0};
-          result = get_token();
-          if(result) result = eval_exp0(val);  // get value to process
-          switch(op)
-          {
-            case ADD:
-              data.value += val.value;
-              break;
-            case SUB:
-              data.value -= val.value;
-              break;
-            case MUL:
-              data.value *= val.value;
-              break;
-            case DIV:
-              if(val.value == 0) result = sntx_err(DIV_BY_ZERO, result);
-              else data.value /= val.value;
-              break;
-            case MOD:
-              if(val.value == 0) result = sntx_err(DIV_BY_ZERO, result);
-              else data.value %= val.value;
-              break;
-            default:
-              data.value = val.value; // assignment
-          }
-          if(result) result = assign_var_by_index(var_index, data);  // assign the value
+          error = ERR_RANGE;
+          run = false;
         }
-        // Set flag to not to call eval_exp1()
-        ret = true;
-      }
-      else // not an assignment
-      {
-        // Restore original token: rewind the program to the first character of
-        // the variable name and read it again. This restores token, token_type
-        // and token_ptr without keeping a copy of the name on the stack.
-        prog = var_ptr;
-        if(result) result = get_token();
-      }
-    }
-  }
-
-  // Process logical operators
-  if((ret == false) && result)
-  {
-    data_type partial_data = {0};
-    result = eval_exp1(data);
-    char op = *token;
-    if(result)
-    {
-      if((op == AND) || (op == OR))
-      {
-        result = get_token();
-        if(result) result = eval_exp0(partial_data);
-        switch(op)
-        { // Perform the logical operation
-          case AND:
-            data.value = (data.value && partial_data.value);
-            break;
-          case OR:
-            data.value = (data.value || partial_data.value);
-            break;
-        }
-      }
-      if(op == '?')
-      {
-        // Check that we found '?'
-        if(*token != '?') result = sntx_err(PARAM_ERR, result);
-        // Check result
-        if(result)
+        break;
+      case OP_SINR:
+      case OP_COSR:
+        sp--;
+        if(!SinCos(sp[-1], sp[0], (op == OP_COSR), sp[-1]))
         {
-          // Check value
-          if(data.value)
-          {
-            // Get token to pass '?'
-            result = get_token();
-            // Get value. Not including comma operator because ternary
-            // operator can be used as function parameter and in this case
-            // comma isn't operator but delimiter. comma can be an operator
-            // in the first ternary operator part, but to keep everything
-            // similar it won't.
-            if(result) result = eval_exp0(data);
-            // Check that we found ':'
-            if(*token != ':') result = sntx_err(PARAM_ERR, result);
-            // Flag to skip first expression - we should ignore any ':' inside braces or parenthesis
-            int parenthesis = 0;
-            int brace = 0;
-            int ternary = 0;
-            // Skip second expression
-            while((((*token != ';') && (*token != ',') && (*token != '}')) || parenthesis || brace || ternary) && (*token != '\0') && result)
-            {
-              result = get_token();
-              if     (*token == '(') parenthesis++;
-              else if(*token == ')') parenthesis--;
-              else if(*token == '{') brace++;
-              else if(*token == '}') brace--;
-              else if(*token == '?') ternary++;
-              else if(*token == ':') ternary--;
-              else; // Do nothing - MISRA rule
-              // We can have -1 if ternary operator enclosed in parenthesis or inside another ternary operator
-              if((parenthesis < 0) || (ternary < 0)) break;
-            }
-          }
-          else
-          {
-            // Variables to count
-            int parenthesis = 0;
-            int brace = 0;
-            int ternary = 1;
-            // Skip first expression
-            while((parenthesis || brace || ternary) && (*token != '\0') && result)
-            {
-              result = get_token();
-              if     (*token == '(') parenthesis++;
-              else if(*token == ')') parenthesis--;
-              else if(*token == '{') brace++;
-              else if(*token == '}') brace--;
-              else if(*token == '?') ternary++;
-              else if(*token == ':') ternary--;
-              else ; // Do nothing - MISRA rule
-              // Should never get below 0
-              if(parenthesis < 0) result = sntx_err(UNBAL_PARENS, result);
-              // Should never get below 0
-              if(ternary < 0) result = sntx_err(PARAM_ERR, result);
-            }
-            // Check that we found ':'
-            if(*token != ':') result = sntx_err(PARAM_ERR, result);
-            // Get token to pass ':'
-            if(result) result = get_token();
-            // Get another value. Not including comma operator because ternary
-            // operator can be used as function parameter and in this case
-            // comma isn't operator but delimiter
-            if(result) result = eval_exp0(data);
-          }
+          error = ERR_RANGE;
+          run = false;
         }
-      }
-    }
-  }
-
-  return result;
-}
-
-// *****************************************************************************
-// ***   Process relational operators   ****************************************
-// *****************************************************************************
-bool LittleC::eval_exp1(data_type& data)
-{
-  bool result = true;
-  data_type partial_data = {0};
-
-  static const char relops[7] = {LT, LE, GT, GE, EQ, NE, 0};
-
-  result = eval_exp2(data);
-  char op = *token;
-  if(strchr(relops, op) && result)
-  {
-    result = get_token();
-    if(*token == ')') result = sntx_err(SYNTAX, result); // eval_exp2 will return 0 if there is nothing and if(a > ) become if(a > 0), but should produce syntax error
-    if(result) result = eval_exp2(partial_data);
-    switch(op)
-    { // Perform the relational operation
-      case LT:
-        data.value = data.value < partial_data.value;
         break;
-      case LE:
-        data.value = data.value <= partial_data.value;
+      case OP_ATAN2:
+        sp--;
+        sp[-1] = Atan2(sp[-1], sp[0]);
         break;
-      case GT:
-        data.value = data.value > partial_data.value;
+      case OP_MIN:
+        sp--;
+        if(sp[0] < sp[-1]) sp[-1] = sp[0];
         break;
-      case GE:
-        data.value = data.value >= partial_data.value;
+      case OP_MAX:
+        sp--;
+        if(sp[0] > sp[-1]) sp[-1] = sp[0];
         break;
-      case EQ:
-        data.value = data.value == partial_data.value;
-        break;
-      case NE:
-        data.value = data.value != partial_data.value;
-        break;
-    }
-  }
-  return result;
-}
-
-// *****************************************************************************
-// ***   Add or subtract two terms   *******************************************
-// *****************************************************************************
-bool LittleC::eval_exp2(data_type& data)
-{
-  bool result = true;
-  char  op;
-  data_type partial_data;
-
-  static const char okops[] = {'(', INC, DEC, '-', '+', 0};
-
-  result = eval_exp3(data);
-  while((((op = *token) == '+') || (op == '-')) && result)
-  {
-    result = get_token();
-
-    if(token_type == DELIMITER && !strchr(okops, *token))
-    {
-      result = sntx_err(SYNTAX, result);
-    }
-
-    if(result) result = eval_exp3(partial_data);
-
-    if(result)
-    {
-      switch(op)
-      {
-        // ***   Add   *********************************************************
-        case '-':
-          data.value -= partial_data.value;
-          break;
-        // ***   Subtract   ****************************************************
-        case '+':
-          data.value += partial_data.value;
-          break;
-      }
-    }
-  }
-  return result;
-}
-
-// *****************************************************************************
-// ***   Multiply or divide two factors   **************************************
-// *****************************************************************************
-bool LittleC::eval_exp3(data_type& data)
-{
-  bool result = true;
-  char op;
-  data_type partial_data;
-
-  static const char okops[] = {'(', INC, DEC, '-', '+', 0};
-
-  result = eval_exp4(data);
-  while((((op = *token) == '*') || (op == '/') || (op == '%')) && result)
-  {
-    result = get_token();
-
-    if(token_type == DELIMITER && !strchr(okops, *token))
-    {
-      result = sntx_err(SYNTAX, result);
-    }
-
-    if(result) result = eval_exp4(partial_data);
-
-    if(result)
-    {
-      switch(op)
-      {
-        // ***   Multiplication   ************************************************
-        case '*':
-          data.value *= partial_data.value;
-          break;
-        // ***   Division   ******************************************************
-        case '/':
-          if(partial_data.value == 0) result = sntx_err(DIV_BY_ZERO, result);
-          else data.value /= partial_data.value;
-          break;
-        // ***   Modulus   *******************************************************
-        case '%':
-          if(partial_data.value == 0) result = sntx_err(DIV_BY_ZERO, result);
-          else data.value %= partial_data.value;
-          break;
-      }
-    }
-  }
-  return result;
-}
-
-// *****************************************************************************
-// ***   Is a unary +, -, ++, -- or logic ! operation   ************************
-// *****************************************************************************
-bool LittleC::eval_exp4(data_type& data)
-{
-  bool result = true;
-  char op = '\0';
-
-  if((*token == '+') || (*token == '-') || (*token == '!') || (*token == INC) || (*token == DEC))
-  {
-    op = *token;
-    result = get_token();
-    if(((op == INC) || (op == DEC)) && result)
-    {
-      data_type val = {0};
-      result = find_var(token, val);
-      if(result)
-      {
-        if(op == INC) val.value++;
-        else          val.value--;
-        result = assign_var(token, val);
-      }
-    }
-  }
-
-  if(result) result = eval_exp5(data);
-
-  if(op == '-') data.value = -(data.value);
-  if(op == '!') data.value = !(data.value);
-
-  return result;
-}
-
-// *****************************************************************************
-// ***   Process parenthesized expression   ************************************
-// *****************************************************************************
-bool LittleC::eval_exp5(data_type& data)
-{
-  bool result = true;
-
-  if(*token == '(')
-  {
-    result = get_token();
-    if(result) result = eval_exp00(data); // get subexpression
-    if(*token != ')') result = sntx_err(PAREN_EXPECTED, result);
-    if(result) result = get_token();
-  }
-  else
-  {
-    result = atom(data);
-  }
-
-  return result;
-}
-
-// *****************************************************************************
-// ***   Find value of number, variable, or function   *************************
-// *****************************************************************************
-bool LittleC::atom(data_type& data)
-{
-  bool result = true;
-
-  int i;
-
-  switch(token_type)
-  {
-    case IDENTIFIER:
-      i = internal_func(token);
-      if(i != -1) // call "standard library" function
-      {
-        result = (*this.*intern_func[i].p)(data);
-      }
-      else if(find_func(token) >= 0) // call user-defined function
-      {
-        result = call(data);
-      }
-      else
-      {
-        // Save variable index instead of a copy of the name: the name is
-        // needed again for the ++/-- assignment below, and an index costs a
-        // few bytes of stack where a name copy costs sizeof(token) bytes in
-        // every recursion level of the expression parser.
-        int var_index = get_var_index(token);
-        result = find_var_by_index(var_index, data); // get var's value
-
-        if(result) result = get_token();
-        if(((*token == INC) || (*token == DEC)) && result)
+      case OP_CLAMP:
+        sp -= 2;
+        // Limits the wrong way round are a mistake in the script: better to
+        // stop than to move to either of them
+        if(sp[0] > sp[1])
         {
-          data_type val = data;
-          if(*token == INC) val.value++;
-          else              val.value--;
-          result = assign_var_by_index(var_index, val);
+          error = ERR_CLAMP;
+          run = false;
         }
-        else putback();
-      }
-      if(result) result = get_token();
-      break;
-
-    case NUMBER: // is numeric constant
-      data.type = INT;
-      data.value = atoi(token);
-      result = get_token();
-      break;
-
-    case STRING: // is string constant
-      data.type = STRING;
-      data.value = (int)(token_ptr - p_buf);
-      result = get_token();
-      break;
-
-    case DELIMITER: // see if character constant or empty expression
-      if((*token == '\'') || (*token == ')'))
-      {
-        if(*token == '\'') // if character constant
+        else if(sp[-1] < sp[0])
         {
-          data.type = CHAR;
-          data.value = *prog;
-          if(*prog != '\0') prog++; // Pass the character (only if not end of program)
-          if(*prog != '\'') result = sntx_err(QUOTE_EXPECTED);
-          else prog++; // Pass the quote mark (only if it is present)
-          if(result) result = get_token();
+          sp[-1] = sp[0];
+        }
+        else if(sp[-1] > sp[1])
+        {
+          sp[-1] = sp[1];
+        }
+        else
+        {
+          ; // Nothing to do - MISRA rule
         }
         break;
-      }
-      // Intentional fall-trough to default to in case of error
-
-    default:
-      result = sntx_err(SYNTAX); // syntax error
+      default:
+        // Can't happen with bytecode from the compiler
+        error = ERR_BYTECODE;
+        run = false;
+        break;
+    }
   }
+  // Paused: goes on with the next instruction
+  if(pause)
+  {
+    run_pc = pc;
+    run_sp = sp;
+    run_fp = fp;
+    running = true;
+  }
+  // Error with its position in the text
+  if(error != nullptr) RuntimeError(error, op_pc);
+  // Return result
+  return (error == nullptr);
+}
 
+// *****************************************************************************
+// ***   Private: Output   *****************************************************
+// *****************************************************************************
+// * Output through the callback, discarded without one
+bool LittleC::Output(const char* fmt, ...)
+{
+  bool result = true;
+  if(output != nullptr)
+  {
+    va_list args;
+    va_start(args, fmt);
+    result = output(output_obj, fmt, args);
+    va_end(args);
+  }
+  // Return result
   return result;
 }
 
 // *****************************************************************************
-// ***   Display an error message   ********************************************
+// ***   Private: PrintString   ************************************************
 // *****************************************************************************
-bool LittleC::sntx_err(int error, bool result)
+// * String literal at pos(its opening quote) with escapes decoded, in pieces
+// * of LITTLEC_OUTPUT_MAX characters
+bool LittleC::PrintString(uint32_t pos)
 {
-  // Record error only if result was good(bad result means we already reported an error)
-  if(result)
+  bool result = true;
+  char buf[LITTLEC_OUTPUT_MAX + 1u];
+  uint32_t len = 0u;
+  pos++;
+  while(result && (At(pos) != '"') && (At(pos) != '\0'))
   {
-    // Message for errors missing from the table
-    error_text = errors[END_ERR].msg;
-    // Find error message
-    for(uint32_t i = 0u; i < sizeof(errors) / sizeof(errors[0]); i++)
+    // Character or escape
+    int ch = At(pos);
+    if(ch == '\\') Escape(pos, ch);
+    else pos++;
+    buf[len] = (char)ch;
+    len++;
+    // Full piece
+    if(len == LITTLEC_OUTPUT_MAX)
     {
-      if(errors[i].err == error)
-      {
-        error_text = errors[i].msg;
-        break;
-      }
+      buf[len] = '\0';
+      result = Output("%s", buf);
+      len = 0u;
     }
-
-    // Find line number of error and start of this line
-    error_line = 1;
-    const char* line_start = p_buf;
-    const char* p = p_buf;
-    // Stop at the error position or at the end of the program
-    while((p != nullptr) && (p < prog) && (*p != '\0'))
-    {
-      // Unix("\n"), Windows("\r\n" - counted at '\n') and Mac("\r") newlines
-      if((*p == '\n') || ((*p == '\r') && (p[1] != '\n')))
-      {
-        error_line++;
-        line_start = p + 1;
-      }
-      p++;
-    }
-    // Include character at the error position unless it is end of line or program
-    if((p != nullptr) && (*p != '\n') && (*p != '\r') && (*p != '\0')) p++;
-    // Skip white spaces at the beginning of the line
-    while((line_start < p) && iswhite(*line_start)) line_start++;
-    // Offending line up to the error position
-    error_line_ptr = line_start;
-    error_line_len = p - line_start;
   }
+  // Rest
+  if(result && (len > 0u))
+  {
+    buf[len] = '\0';
+    result = Output("%s", buf);
+  }
+  // Return result
+  return result;
+}
 
+// *****************************************************************************
+// ***   Private: PrintFixed   *************************************************
+// *****************************************************************************
+// * value / 10^decimals with exactly decimals digits after the point
+bool LittleC::PrintFixed(int value, uint32_t decimals)
+{
+  // Magnitude in unsigned: INT_MIN has no positive int
+  uint32_t magnitude = (value < 0) ? (0u - (uint32_t)value) : (uint32_t)value;
+  uint32_t scaler = POW10[decimals];
+  // Sign, integer part, fraction
+  return Output("%s%u.%0*u", (value < 0) ? "-" : "", (unsigned int)(magnitude / scaler), (int)decimals, (unsigned int)(magnitude % scaler));
+}
+
+// *****************************************************************************
+// ***   Private: Error   ******************************************************
+// *****************************************************************************
+// * Compile error at the current position. The end of the text inside a
+// * function means a brace is missing.
+bool LittleC::Error(Ctx& c, const char* error)
+{
+  if(c.pass != PASS_LOCATE)
+  {
+    SetError((c.in_func && (c.tok == TK_END)) ? ERR_BRACES : error, c.pos);
+  }
+  // Always false: the caller returns it
   return false;
 }
 
 // *****************************************************************************
-// ***   Get a token   *********************************************************
+// ***   Private: RuntimeError   ***********************************************
 // *****************************************************************************
-bool LittleC::get_token(void)
+// * Error of the instruction at pc: compiling again finds where it comes from
+void LittleC::RuntimeError(const char* error, uint32_t pc)
 {
-  bool result = true;
-
-  // Count this token against the execution budget. When the budget is spent
-  // the error is reported and the function returns before lexing anything:
-  // token, tok and token_type still describe the previous token. That is
-  // safe only because every caller checks the result and unwinds - a scan
-  // loop that ignores it would spin on the stale token forever.
-  // INT32_MAX in TOKEN_BUDGET disables the limit.
-  if(tokens_remaining != INT32_MAX)
+  if(error_text == nullptr)
   {
-    if(tokens_remaining > 0) tokens_remaining--;
-    else return sntx_err(EXECUTION_LIMIT);
+    // Message first: nothing found while locating can replace it
+    error_text = error;
+    uint32_t pos = pc;
+    bool found = CompilePass(PASS_LOCATE, pos);
+    SetErrorPos(found ? pos : NO_POS);
   }
+}
 
-  char *temp;
-
-  token_type = UNDEFTT;
-  tok = UNDEFTOK;
-  token_ptr = nullptr;
-
-  temp = token;
-  *temp = '\0';
-
-  // Skip over white spaces and new lines
-  while((iswhite(*prog) || (*prog == '\r') || (*prog == '\n')) && *prog) prog++;
-
-  // Skip over white spaces and new lines
-  while(*prog)
+// *****************************************************************************
+// ***   Private: SetError   ***************************************************
+// *****************************************************************************
+// * Only the first error is kept
+void LittleC::SetError(const char* error, uint32_t pos)
+{
+  if(error_text == nullptr)
   {
-    // Skip over white spaces and new lines
-    if(iswhite(*prog) || (*prog == '\r') || (*prog == '\n'))
-    {
-      prog++;
-      continue;
-    }
-    // Skip multiline comments
-    if((*prog == '/') && (*(prog + 1) == '*'))
-    {
-      while(!((*prog == '*') && (*(prog + 1) == '/')) && (*prog != '\0')) prog++;
-      // Skip comment end
-      if(*prog != '\0')
-      {
-        prog++; // prog will be increased after break
-        prog++; // prog will be increased after break
-      }
-      continue;
-    }
-    // Look for single line comments
-    if((*prog == '/') && (*(prog + 1) == '/'))
-    {
-      prog += 2;
-      while((*prog != '\n') && (*prog != '\r') && (*prog != '\0')) prog++; // Find end of the line
-      continue;
-    }
-    // If we did not enter in any of conditions above - we should exit this cycle
-    break;
+    error_text = error;
+    SetErrorPos(pos);
   }
+}
 
-  // End of file
-  if(*prog == '\0')
+// *****************************************************************************
+// ***   Private: SetErrorPos   ************************************************
+// *****************************************************************************
+// * Line number, the line after leading blanks and its length up to pos
+void LittleC::SetErrorPos(uint32_t pos)
+{
+  if((pos == NO_POS) || (text == nullptr))
   {
-    *token = '\0';
-    tok = END;
-    token_type = DELIMITER;
-  }
-  // Block delimiters
-  else if(strchr("{}", *prog))
-  {
-    *temp = *prog;
-    temp++;
-    *temp = '\0';
-    prog++;
-    token_type = BLOCK;
+    // No position
+    error_line = 0;
+    error_line_ptr = nullptr;
+    error_line_len = 0;
   }
   else
   {
-    // Is or might be a relation operator
-    if(strchr("!<>=+-*/%&|", *prog))
+    if(pos > text_size) pos = text_size;
+    // Line and its start: \n, \r\n and \r end a line
+    uint32_t line = 1u;
+    uint32_t start = 0u;
+    for(uint32_t i = 0u; i < pos; i++)
     {
-      char temp_tok = '\0';
-      switch(*prog)
+      if((text[i] == '\n') || ((text[i] == '\r') && (At(i + 1u) != '\n')))
       {
-        // *******************************************************************
-        case '=':
-          if(*(prog + 1) == '=') temp_tok = EQ;
-          break;
-        // *******************************************************************
-        case '!':
-          if(*(prog + 1) == '=') temp_tok = NE;
-          break;
-        // *******************************************************************
-        case '<':
-          if(*(prog + 1) == '=')      temp_tok = LE;
-          else if(*(prog + 1) == '<') temp_tok = LS;
-          else
-          {
-            // Single character token processed there
-            prog++; *temp = LT; temp++; *temp = '\0';
-            token_type = DELIMITER;
-          }
-          break;
-        // *******************************************************************
-        case '>':
-          if(*(prog + 1) == '=')      temp_tok = GE;
-          else if(*(prog + 1) == '>') temp_tok = RS;
-          else
-          {
-            // Single character token processed there
-            prog++; *temp = GT; temp++; *temp = '\0';
-            token_type = DELIMITER;
-          }
-          break;
-        // *******************************************************************
-        case '+':
-          if(*(prog + 1) == '+') temp_tok = INC;
-          if(*(prog + 1) == '=') temp_tok = ADD;
-          break;
-        // *******************************************************************
-        case '-':
-          if(*(prog + 1) == '-') temp_tok = DEC;
-          if(*(prog + 1) == '=') temp_tok = SUB;
-          break;
-        // *******************************************************************
-        case '*':
-          if(*(prog + 1) == '=') temp_tok = MUL;
-          break;
-        // *******************************************************************
-        case '/':
-          if(*(prog + 1) == '=') temp_tok = DIV;
-          break;
-        // *******************************************************************
-        case '%':
-          if(*(prog + 1) == '=') temp_tok = MOD;
-          break;
-        // *******************************************************************
-        case '&':
-          if(*(prog + 1) == '&') temp_tok = AND;
-          break;
-        // *******************************************************************
-        case '|':
-          if(*(prog + 1) == '|') temp_tok = OR;
-          break;
-      }
-      // If we need to set two characters token
-      if(temp_tok != '\0')
-      {
-        // Advance prog two characters
-        prog++; prog++;
-        // Set token
-        *temp = temp_tok; temp++; *temp = temp_tok; temp++; *temp = '\0';
-        // Set token type
-        token_type = DELIMITER;
+        line++;
+        start = i + 1u;
       }
     }
-
-    if(token_type == UNDEFTT)
-    {
-      // Check for other delimiters
-      if(strchr("!+-*^/%=;:(),'?", *prog))
-      {
-        *temp = *prog;
-        prog++; // advance to next position
-        temp++;
-        *temp = '\0';
-        token_type = DELIMITER;
-      }
-      else if(*prog=='"') // Quoted string
-      {
-        token_ptr = prog; // Save string pointer to use get_token() on it later
-        prog++; // Pass "
-        if((*prog == '\r') || (*prog == '\n') || (*prog == '\0')) result = sntx_err(SYNTAX, result);
-        // Copy string
-        while((*prog != '"') && result)
-        {
-          // Make sure there is room for the character and the terminator
-          if((temp - token) >= (int)(sizeof(token) - 1u))
-          {
-            result = sntx_err(TOO_LONG_TOKEN, result);
-            break;
-          }
-          // Check for \n escape sequence and replace it with \n character
-          if(*prog == '\\')
-          {
-            if(*(prog + 1) == 'n')
-            {
-              prog++;
-              *temp++ = '\n';
-            }
-          }
-          else
-          {
-            *temp++ = *prog;
-          }
-          // Advance program pointer
-          prog++;
-          // Check character
-          if((*prog == '\r') || (*prog == '\n') || (*prog == '\0')) result = sntx_err(SYNTAX, result);
-        }
-        // Pass closing quote. On unterminated string(error is set above) prog
-        // must stay on the terminator, otherwise following get_token() calls
-        // would read past the end of the program buffer.
-        if(*prog == '"') prog++;
-        *temp = '\0';
-        token_type = STRING;
-      }
-      else if(isdigit(*prog)) // Number
-      {
-        while(!isdelim(*prog))
-        {
-          // Make sure there is room for the character and the terminator
-          if((temp - token) >= (int)(sizeof(token) - 1u))
-          {
-            result = sntx_err(TOO_LONG_TOKEN, result);
-            break;
-          }
-          *temp++ = *prog++;
-        }
-        *temp = '\0';
-        token_type = NUMBER;
-      }
-      else
-      {
-        if(isalpha(*prog)) // Var or command
-        {
-          // Save token pointer. Valid only for variable, command, function or string.
-          token_ptr = prog;
-          while(!isdelim(*prog))
-          {
-            // Make sure there is room for the character and the terminator
-            if((temp - token) >= (int)(sizeof(token) - 1u))
-            {
-              result = sntx_err(TOO_LONG_TOKEN, result);
-              break;
-            }
-            *temp++ = *prog++;
-          }
-          token_type = TEMP;
-        }
-
-        *temp = '\0';
-
-        // See if a string is a command or a variable
-        if(token_type == TEMP)
-        {
-          tok = look_up(token); // convert to internal rep
-          if(tok) token_type = KEYWORD; // is a keyword
-          else token_type = IDENTIFIER;
-        }
-      }
-    }
+    // Skip leading blanks
+    while((start < pos) && ((text[start] == ' ') || (text[start] == '\t'))) start++;
+    error_line = (int)line;
+    error_line_ptr = &text[start];
+    error_line_len = (int)(pos - start);
   }
-
-  if(token_type == UNDEFTT)
-  {
-    // Undefined token - end of program
-    *token = '\0';
-    tok = END;
-    token_type = DELIMITER;
-    // Show an error
-    result = sntx_err(UNDEFINED_TOKEN, result);
-  }
-
-  return result;
-}
-// *****************************************************************************
-// ***   Get string token by index   *******************************************
-// *****************************************************************************
-bool LittleC::get_string_token(int idx)
-{
-  // Index is a calculated value: arithmetic on a string literal in a script
-  // produces an arbitrary number with type STRING. It must be validated
-  // before use, otherwise prog becomes a wild pointer and tokenization
-  // reads(and can fault) outside of the program buffer.
-  if((idx < 0) || (idx >= p_buf_size) || (p_buf[idx] != '"')) return sntx_err(NOT_STRING);
-  const char* tmp = prog; // Save current program idx
-  prog = &p_buf[idx]; // Set prog to string token
-  bool result = get_token(); // Get token to fill token[]
-  if(token_type != STRING) result = sntx_err(NOT_STRING, result);
-  prog = tmp; // Restore prog index. Last token is lost, putback can't be used after that, only get_token can be used.
-  return result;
-}
-
-// *****************************************************************************
-// ***   Return a token to input stream   **************************************
-// *****************************************************************************
-void LittleC::putback(void)
-{
-  char *t = token;
-  for(; *t; t++) prog--;
-}
-
-// *****************************************************************************
-// ***   Look up a token's internal representation in the token table   ********
-// *****************************************************************************
-int LittleC::look_up(char *s)
-{
-// Conversation to lower case should be done only for internal commands.
-// For variables and function names we want to have them unchanged. 
-// For now this converation is disabled, right way to do it to copy string to
-// temporary buffer and convert it to lower case.
-// 
-//  // Convert to lowercase
-//  char *p = s;
-//  while(*p) {*p = tolower(*p); p++;}
-
-  // See if token is in table
-  for(int i = 0; *table[i].command; i++)
-  {
-    if(!strcmp(table[i].command, s)) return table[i].tok;
-  }
-
-  return 0; // unknown command
-}
-
-// *****************************************************************************
-// ***   Return index of internal library function or -1 if not found   ********
-// *****************************************************************************
-int LittleC::internal_func(char *s)
-{
-  for(int i = 0; intern_func[i].f_name[0]; i++)
-  {
-    if(!strcmp(intern_func[i].f_name, s)) return i;
-  }
-  return -1;
-}
-
-// *****************************************************************************
-// ***   Return true if c is a delimiter   *************************************
-// *****************************************************************************
-int LittleC::isdelim(char c)
-{
-  if(strchr(" !:;,+-<>'/*%^=()?{}", c) || (c == 9) || (c == '\r') || (c == '\n') || (c == 0)) return 1;
-  return 0;
-}
-
-// *****************************************************************************
-// ***   Return 1 if c is space or tab   ***************************************
-// *****************************************************************************
-int LittleC::iswhite(char c)
-{
-  if((c == ' ') || (c == '\t')) return 1;
-  else return 0;
-}
-
-// *****************************************************************************
-// ***   Compare two strings, return 0 if equal   ******************************
-// *****************************************************************************
-bool LittleC::strcomp(const char* str1, const char* str2)
-{
-  bool is_different = false;
-
-  // Cycle until both delimiter found
-  while(!(isdelim(*str1) && isdelim(*str2)))
-  {
-    // Strings can have different delimiters
-    if(*str1 != *str2)
-    {
-      is_different = true;
-      break;
-    }
-    // increase pointers to move to next character
-    str1++;
-    str2++;
-  }
-
-  return is_different;
-}
-
-// *****************************************************************************
-// *****************************************************************************
-// ***   LCLIB.cpp   ***********************************************************
-// *****************************************************************************
-// *****************************************************************************
-
-// *****************************************************************************
-// ***   Helper function to avoid copy-paste for functions without arguments   *
-// *****************************************************************************
-bool LittleC::no_arg_func()
-{
-  bool result = get_token();
-  if(*token != '(') result = sntx_err(PAREN_EXPECTED, result);
-  if(result) result = get_token();
-  if(*token != ')') result = sntx_err(PAREN_EXPECTED, result);
-  return result;
-}
-
-// *****************************************************************************
-// ***   Put a character to the display   **************************************
-// *****************************************************************************
-bool LittleC::call_putch(data_type& ret)
-{
-  // Consume opening parenthesis. A bare eval_exp() here would not stop at
-  // the closing parenthesis and would absorb any operators that follow the
-  // call, e.g. putch(65) + putch(66) would evaluate 65 + putch(66).
-  bool result = get_token();
-  if(*token != '(') result = sntx_err(PAREN_EXPECTED, result);
-  // Evaluate the argument
-  if(result) result = eval_exp(ret);
-  // Consume closing parenthesis
-  if(result) result = get_token();
-  if(*token != ')') result = sntx_err(PAREN_EXPECTED, result);
-
-  if(result) result = Output("%c", (char)ret.value);
-
-  return result;
-}
-
-// *****************************************************************************
-// ***   Call puts()   *********************************************************
-// *****************************************************************************
-bool LittleC::call_puts(data_type& ret)
-{
-  bool result = true;
-
-  ret = {0};
-
-  result = get_token();
-  if(*token != '(') result = sntx_err(PAREN_EXPECTED, result);
-  if(result)
-  {
-    result = get_token();
-    if(token_type != STRING) result = sntx_err(QUOTE_EXPECTED, result);
-  }
-  if(result)
-  {
-    // Output the string(token is user data, so it must not be used as the format string)
-    result = Output("%s\n", token);
-
-    if(result) result = get_token();
-    if(*token != ')') result = sntx_err(PAREN_EXPECTED, result);
-  }
-
-  return result;
-}
-
-// *****************************************************************************
-// ***   A built-in console output function   **********************************
-// *****************************************************************************
-bool LittleC::call_print(data_type& ret)
-{
-  bool result = true;
-
-  ret = {VOID, 0};
-
-  result = get_token();
-  if(*token != '(') result = sntx_err(PAREN_EXPECTED, result);
-  else *token = ','; // Set token to enter inside next cycle
-
-  // Do cycle to process all arguments
-  while((*token != ')') && (*token == ',') && result)
-  {
-    result = get_token();
-    if(!result) break;
-
-    // No arguments call - just exit. Token type must be checked:
-    // a string argument may begin with ')' (e.g. println(") text"))
-    // and must not be confused with the closing parenthesis.
-    if((token_type == DELIMITER) && (*token == ')'))
-    {
-      break;
-    }
-    else if(token_type == STRING) // Output a string
-    {
-      // Print string(token is user data, so it must not be used as the format string)
-      result = Output("%s", token);
-    }
-    else // Output result of expression
-    {
-      // putback last token to process expression
-      putback();
-      // Process expression
-      data_type data = {0};
-      result = eval_exp(data);
-      // Output the result
-      if(result)
-      {
-        switch(data.type)
-        {
-          case VOID:
-            // Void type - just ignore and output nothing
-            break;
-          case CHAR:
-            result = Output("%c", (char)data.value);
-            break;
-          case INT:
-            result = Output("%d", (int)data.value);
-            break;
-          case STRING:
-            result = get_string_token(data.value);
-            // token is user data, so it must not be used as the format string
-            if(result) result = Output("%s", token);
-            break;
-          default:
-            // Any other type - error
-            result = sntx_err(TYPE_EXPECTED);
-            break;
-        }
-      }
-    }
-    if(result) result = get_token();
-  }
-
-  if(*token != ')') result = sntx_err(PAREN_EXPECTED, result);
-
-  return result;
-}
-
-// *****************************************************************************
-// ***   A built-in console output function with new line   ********************
-// *****************************************************************************
-bool LittleC::call_println(data_type& ret)
-{
-  bool result = call_print(ret);
-
-  // Add new line character
-  if(result) result = Output("\n");
-
-  return result;
-}
-
-// *****************************************************************************
-// ***   A built-in console output function for fixed-point number   ***********
-// *****************************************************************************
-bool LittleC::call_printfp(data_type& ret)
-{
-  bool result = true;
-  data_type data = {0}, scaler = {0};
-  int precision = 0; // Variables to convert scaler to precision
-
-  result = get_token();
-  if(*token != '(') result = sntx_err(PAREN_EXPECTED, result);
-  if(result) result = eval_exp(data);
-  if(result) result = get_token();
-  if(*token != ',') result = sntx_err(PARAM_ERR, result);
-  if(result) result = eval_exp(scaler);
-  if(result) result = get_token();
-  if(*token != ')') result = sntx_err(PAREN_EXPECTED, result);
-
-  // Convert scaler to precision to use later
-  if(result)
-  {
-    // Save scaler value to mess with it
-    int scl_val = scaler.value;
-    // Convert scaler to precision
-    while(scl_val >= 10)
-    {
-      // Scaler should be power of 10
-      if(scl_val % 10)
-      {
-        break;
-      }
-      else
-      {
-        scl_val /= 10;
-        precision++;
-      }
-    }
-    // Scaler should be power of 10 and precision shouldn't be greater than 9
-    if((scl_val != 1) || (precision > 9))
-    {
-      result = sntx_err(PARAM_ERR);
-    }
-  }
-
-  // Print string
-  if(result)
-  {
-    if(scaler.value == 1)
-    {
-      result = Output("%d", data.value);
-    }
-    else
-    {
-      // Find sign: sigh should be handled separately, because it will be lost
-      // for values less than scaler.
-      bool is_negative = data.value < 0;
-      // Remove sign from number
-      data.value = abs(data.value);
-
-      // Print string: precision is the width of the fractional part
-      result = Output("%s%d.%0*d", is_negative ? "-" : "", data.value / scaler.value, precision, data.value % scaler.value);
-    }
-  }
-
-  // This function return VOID type which allow to use if inside print()
-  ret.type = VOID;
-  ret.value = 0;
-
-  return result;
-}
-
-// *****************************************************************************
-// ***   Return absolute value   ***********************************************
-// *****************************************************************************
-bool LittleC::call_abs(data_type& ret)
-{
-  // Consume opening parenthesis (see call_putch() comment)
-  bool result = get_token();
-  if(*token != '(') result = sntx_err(PAREN_EXPECTED, result);
-  // Evaluate the argument
-  if(result) result = eval_exp(ret);
-  // Consume closing parenthesis
-  if(result) result = get_token();
-  if(*token != ')') result = sntx_err(PAREN_EXPECTED, result);
-  if(result) ret.value = abs(ret.value);
-  return result;
-}
-
-// *****************************************************************************
-// ***   Return square root value   ********************************************
-// *****************************************************************************
-bool LittleC::call_sqrt(data_type& ret)
-{
-  // Consume opening parenthesis (see call_putch() comment)
-  bool result = get_token();
-  if(*token != '(') result = sntx_err(PAREN_EXPECTED, result);
-  // Evaluate the argument
-  if(result) result = eval_exp(ret);
-  // Consume closing parenthesis
-  if(result) result = get_token();
-  if(*token != ')') result = sntx_err(PAREN_EXPECTED, result);
-  // Negative input has no integer square root: return 0 instead of the
-  // undefined behavior of converting NaN to int
-  if(result) ret.value = (ret.value > 0) ? (int)sqrt((double)ret.value) : 0;
-  return result;
-}
-
-// *****************************************************************************
-// ***   Return current X axis value   *****************************************
-// *****************************************************************************
-bool LittleC::call_getaxisposx(data_type& ret)
-{
-  ret.type = INT;
-  ret.value = GrblComm::GetInstance().GetAxisPosition(GrblComm::AXIS_X);
-  return no_arg_func();
-}
-
-// *****************************************************************************
-// ***   Return current Y axis value   *****************************************
-// *****************************************************************************
-bool LittleC::call_getaxisposy(data_type& ret)
-{
-  ret.type = INT;
-  ret.value = GrblComm::GetInstance().GetAxisPosition(GrblComm::AXIS_Y);
-  return no_arg_func();
-}
-
-// *****************************************************************************
-// ***   Return current Z axis value   *****************************************
-// *****************************************************************************
-bool LittleC::call_getaxisposz(data_type& ret)
-{
-  ret.type = INT;
-  ret.value = GrblComm::GetInstance().GetAxisPosition(GrblComm::AXIS_Z);
-  return no_arg_func();
-}
-
-// *****************************************************************************
-// ***   Return current X axis value in um   ***********************************
-// *****************************************************************************
-bool LittleC::call_getmetricaxisposx(data_type& ret)
-{
-  ret.type = INT;
-  ret.value = GrblComm::GetInstance().ConvertUnitsToMetric(GrblComm::GetInstance().GetAxisPosition(GrblComm::AXIS_X));
-  return no_arg_func();
-}
-
-// *****************************************************************************
-// ***   Return current Y axis value in um   ***********************************
-// *****************************************************************************
-bool LittleC::call_getmetricaxisposy(data_type& ret)
-{
-  ret.type = INT;
-  ret.value = GrblComm::GetInstance().ConvertUnitsToMetric(GrblComm::GetInstance().GetAxisPosition(GrblComm::AXIS_Y));
-  return no_arg_func();
-}
-
-// *****************************************************************************
-// ***   Return current Z axis value in um   ***********************************
-// *****************************************************************************
-bool LittleC::call_getmetricaxisposz(data_type& ret)
-{
-  ret.type = INT;
-  ret.value = GrblComm::GetInstance().ConvertUnitsToMetric(GrblComm::GetInstance().GetAxisPosition(GrblComm::AXIS_Z));
-  return no_arg_func();
-}
-
-// *****************************************************************************
-// ***   Return current X axis value in tenths(0.0001 inch)   ******************
-// *****************************************************************************
-bool LittleC::call_getimperialaxisposx(data_type& ret)
-{
-  ret.type = INT;
-  ret.value = GrblComm::GetInstance().ConvertUnitsToImperial(GrblComm::GetInstance().GetAxisPosition(GrblComm::AXIS_X));
-  return no_arg_func();
-}
-
-// *****************************************************************************
-// ***   Return current Y axis value in tenths(0.0001 inch)   ******************
-// *****************************************************************************
-bool LittleC::call_getimperialaxisposy(data_type& ret)
-{
-  ret.type = INT;
-  ret.value = GrblComm::GetInstance().ConvertUnitsToImperial(GrblComm::GetInstance().GetAxisPosition(GrblComm::AXIS_Y));
-  return no_arg_func();
-}
-
-// *****************************************************************************
-// ***   Return current Z axis value in tenths(0.0001 inch)   ******************
-// *****************************************************************************
-bool LittleC::call_getimperialaxisposz(data_type& ret)
-{
-  ret.type = INT;
-  ret.value = GrblComm::GetInstance().ConvertUnitsToImperial(GrblComm::GetInstance().GetAxisPosition(GrblComm::AXIS_Z));
-  return no_arg_func();
-}
-
-// *****************************************************************************
-// ***   Return current mode(radius/diameter)   ********************************
-// *****************************************************************************
-bool LittleC::call_islathediametermode(data_type& ret)
-{
-  ret.type = INT;
-  ret.value = GrblComm::GetInstance().IsLatheDiameterMode();
-  return no_arg_func();
 }

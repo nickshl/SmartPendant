@@ -51,17 +51,17 @@ main()
     for(int pass = 0; pass < passes_cnt + 1; pass++)
     {
       // Move tool away from part
-      println("G0 Z", printfp(z_safe_position, 1000));
+      println("G0 Z", fp3(z_safe_position));
       // Start point of the pass. Distance is multiplied in two parts to avoid
       // 32-bit overflow for big areas.
       int y_position = start_y_position;
       if(passes_cnt) y_position += (y_distance / passes_cnt) * pass + ((y_distance % passes_cnt) * pass) / passes_cnt;
       // Return tool to the next start point
-      println("G0 X", printfp(start_x_position, 1000), " Y", printfp(y_position, 1000));
+      println("G0 X", fp3(start_x_position), " Y", fp3(y_position));
       // Move tool down in position
-      println("G1 Z", printfp(z_position, 1000), " F", feed);
+      println("G1 Z", fp3(z_position), " F", feed);
       // Make a pass
-      println("G1 X", printfp(end_x_position, 1000), " F", feed);
+      println("G1 X", fp3(end_x_position), " F", feed);
     }
   }
   else // Y Axis direction
@@ -75,21 +75,21 @@ main()
     for(int pass = 0; pass < passes_cnt + 1; pass++)
     {
       // Move tool away from part
-      println("G0 Z", printfp(z_safe_position, 1000));
+      println("G0 Z", fp3(z_safe_position));
       // Start point of the pass(see above)
       int x_position = start_x_position;
       if(passes_cnt) x_position += (x_distance / passes_cnt) * pass + ((x_distance % passes_cnt) * pass) / passes_cnt;
       // Return tool to the next start point
-      println("G0 Y", printfp(start_y_position, 1000), " X", printfp(x_position, 1000));
+      println("G0 Y", fp3(start_y_position), " X", fp3(x_position));
       // Move tool down in position
-      println("G1 Z", printfp(z_position, 1000), " F", feed);
+      println("G1 Z", fp3(z_position), " F", feed);
       // Make a pass
-      println("G1 Y", printfp(end_y_position, 1000), " F", feed);
+      println("G1 Y", fp3(end_y_position), " F", feed);
     }
   }
 
   // Move tool away from part before spindle is stopped
-  println("G0 Z", printfp(z_safe_position, 1000));
+  println("G0 Z", fp3(z_safe_position));
 
   // Restore modal state. Spindle state is restored too, so stop it after that.
   println("M72; Restore modal state");

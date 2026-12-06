@@ -79,26 +79,26 @@ main()
         // Cutting position
         z_position -= rough_pass_distance;
         // Move tool to cut position
-        println("G1 Z", printfp(z_position, 1000), " F", rough_feed);
+        println("G1 Z", fp3(z_position), " F", rough_feed);
         // Make a pass
-        println("G1 X", printfp(face_x_position, 1000), " F", rough_feed);
+        println("G1 X", fp3(face_x_position), " F", rough_feed);
         // Move tool away from part(1 mm clearance)
-        println("G0 Z", printfp(z_position + 1000, 1000));
+        println("G0 Z", fp3(z_position + 1000));
         // Return tool to start point
-        println("G0 X", printfp(start_x_position, 1000));
+        println("G0 X", fp3(start_x_position));
       }
       // Set speed for the final pass
       if(finish_speed != 0) println("G97 M3 S", finish_speed);
       // Final pass
       z_position = end_z_position;
       // Move tool to cut position
-      println("G1 Z", printfp(z_position, 1000), " F", finish_feed);
+      println("G1 Z", fp3(z_position), " F", finish_feed);
       // Make a pass
-      println("G1 X", printfp(face_x_position, 1000), " F", finish_feed);
+      println("G1 X", fp3(face_x_position), " F", finish_feed);
       // Move tool away from part(1 mm clearance)
-      println("G0 Z", printfp(z_position + 1000, 1000));
+      println("G0 Z", fp3(z_position + 1000));
       // Return tool to start point
-      println("G0 X", printfp(start_x_position, 1000));
+      println("G0 X", fp3(start_x_position));
     }
 
     // Wall pass
@@ -117,23 +117,23 @@ main()
       // Set speed if it wasn't set for the final facing pass
       if((finish_speed != 0) && (face_x_position == start_x_position)) println("G97 M3 S", finish_speed);
       // Return tool to start Z after facing passes
-      if(face_x_position != start_x_position) println("G0 Z", printfp(start_z_position, 1000));
+      if(face_x_position != start_x_position) println("G0 Z", fp3(start_z_position));
       // Move tool to the wall
-      if(clear_x_position != start_x_position) println("G0 X", printfp(clear_x_position, 1000));
+      if(clear_x_position != start_x_position) println("G0 X", fp3(clear_x_position));
       // Dive to face diameter
-      println("G1 X", printfp(end_x_position, 1000), " F", finish_feed);
+      println("G1 X", fp3(end_x_position), " F", finish_feed);
       // Make a pass along the wall
-      println("G1 Z", printfp(end_z_position, 1000), " F", finish_feed);
+      println("G1 Z", fp3(end_z_position), " F", finish_feed);
       // Move tool away from the corner diagonally
-      println("G0 X", printfp(retract_x_position, 1000), " Z", printfp(retract_z_position, 1000));
+      println("G0 X", fp3(retract_x_position), " Z", fp3(retract_z_position));
       // Return tool to start position
-      println("G0 Z", printfp(start_z_position, 1000));
-      println("G0 X", printfp(start_x_position, 1000));
+      println("G0 Z", fp3(start_z_position));
+      println("G0 X", fp3(start_x_position));
     }
     else
     {
       // Move tool to the new face
-      println("G1 Z", printfp(end_z_position, 1000), " F", finish_feed);
+      println("G1 Z", fp3(end_z_position), " F", finish_feed);
     }
 
     // Restore modal state. Spindle state is restored too, so stop it after that.

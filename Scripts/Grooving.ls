@@ -58,26 +58,26 @@ main()
       // Set speed(if any)
       if((i == 0) && (cut_speed != 0)) println("G97 M3 S", cut_speed);
       // Make fast dive
-      if(is_dive) println("G0 X", printfp(dive_x_position, 1000));
+      if(is_dive) println("G0 X", fp3(dive_x_position));
       // Cutting radius
       current_x_position += is_outside ? -distance : distance;
       // Make a pass
-      println("G1 X", printfp(current_x_position, 1000), " F", cut_feed);
+      println("G1 X", fp3(current_x_position), " F", cut_feed);
       // Retract tool
-      println("G0 X", printfp(start_x_position, 1000));
+      println("G0 X", fp3(start_x_position));
       // Second side pass only if width is set
       if(cut_width != 0)
       {
         // Move tool to different Z location
-        println("G0 Z", printfp(z_position + cut_width, 1000));
+        println("G0 Z", fp3(z_position + cut_width));
         // Make fast dive
-        if(is_dive) println("G0 X", printfp(dive_x_position, 1000));
+        if(is_dive) println("G0 X", fp3(dive_x_position));
         // Make a pass
-        println("G1 X", printfp(current_x_position, 1000), " F", cut_feed);
+        println("G1 X", fp3(current_x_position), " F", cut_feed);
         // Retract tool
-        println("G0 X", printfp(start_x_position, 1000));
+        println("G0 X", fp3(start_x_position));
         // Move tool to initial Z location
-        println("G0 Z", printfp(z_position, 1000));
+        println("G0 Z", fp3(z_position));
       }
     }
 

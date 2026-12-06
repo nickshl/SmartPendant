@@ -67,6 +67,10 @@ Result GCodeGeneratorScr::Setup(int32_t y, int32_t height)
 
   // Set interpreter output callback
   interpreter.SetOutput(OutputCallback, this);
+  // Set functions scripts can call
+  interpreter.SetHostFunctions(HOST_FUNCTIONS, HOST_FUNCTIONS_CNT, this);
+  // Script runs in slices of milliseconds
+  interpreter.SetClock(RtosTick::GetTimeMs);
 
   // All good
   return Result::RESULT_OK;
@@ -97,6 +101,13 @@ Result GCodeGeneratorScr::Show()
 // *****************************************************************************
 Result GCodeGeneratorScr::Hide()
 {
+  // Screen goes away in the middle of generation: stop it like Abort
+  if(generating)
+  {
+    EndGeneration();
+    ReleaseOutputPointer();
+  }
+
   // Hide free memory info
   Application::GetInstance().HideMemoryInfo();
 
@@ -116,6 +127,19 @@ Result GCodeGeneratorScr::Hide()
 // *****************************************************************************
 Result GCodeGeneratorScr::TimerExpired(uint32_t interval)
 {
+  // Script is running - next slice
+  if(generating)
+  {
+    bool success = interpreter.Continue(SCRIPT_SLICE_MS);
+    // Script ended(or failed)
+    if(!interpreter.IsRunning())
+    {
+      // Hide message box with Abort, FinishGeneration() may show another one
+      EndGeneration();
+      FinishGeneration(success);
+    }
+  }
+
   // Return ok - we don't check semaphore give error, because we don't need to.
   return Result::RESULT_OK;
 }
@@ -190,46 +214,23 @@ Result GCodeGeneratorScr::ProcessMenuOkCallback(GCodeGeneratorScr* obj_ptr, void
             // Set output buffer and if successful
             if(txt != nullptr)
             {
-              // Generate GCode for ProgramSender
-              if(ths.interpreter.Execute())
+              // Generate GCode for ProgramSender: the first slice right away
+              bool success = ths.interpreter.Execute(SCRIPT_SLICE_MS);
+              // Script still runs - the rest from TimerExpired(), with a
+              // message box to abort it
+              if(ths.interpreter.IsRunning())
               {
-                // Save result if it is enabled in settings
-                if(NVM::GetInstance().GetValue(NVM::SAVE_SCRIPT_RESULT))
-                {
-                  // File write count
-                  UINT wbytes;
-                  // Mount SD
-                  FRESULT fres = f_mount(&SDFatFS, (TCHAR const*)SDPath, 0);
-                  // Open file
-                  if(fres == FR_OK) fres = f_open(&SDFile, "Result.nc", FA_CREATE_ALWAYS | FA_WRITE);
-                  // If file was opened - write data and close it regardless of the write result
-                  if(fres == FR_OK)
-                  {
-                    // Write data to file
-                    fres = f_write(&SDFile, ProgramSender::GetInstance().GetDataBufferPtr(), ProgramSender::GetInstance().GetDataBufferLength(), &wbytes);
-                    // Close file even if the write failed to avoid leaking the file handle
-                    f_close(&SDFile);
-                  }
-                }
-                // Switch to the Program Sender screen if successful
-                Application::GetInstance().ChangeScreen(ProgramSender::GetInstance());
+                ths.generating = true;
+                ths.msg_box.Setup("Generating", "Script is running...");
+                ths.msg_box.SetLeftButton("");
+                ths.msg_box.SetRightButton("Abort");
+                ths.msg_box.SetCallback(AppTask::GetCurrent(), reinterpret_cast<CallbackPtr>(ProcessAbortCallback), &ths);
+                ths.msg_box.Show(10000u);
               }
               else
               {
-                // If unsuccessful - put error text into the output buffer(the
-                // program in it is incomplete) 
-                ths.FormatError(txt, size);
-                // And display message box with it
-                ths.msg_box.Setup("Error", txt);
-                // Show message box with request
-                ths.msg_box.Show(10000u);
-                // The buffer stays owned by this screen and is released when
-                // the message box is dismissed.
+                ths.FinishGeneration(success);
               }
-              // Interpreter is done with the output buffer which belongs to
-              // program sender from now on: clear the pointer so a later
-              // variable reset(Cancel) can't write into it
-              ths.out_buf = nullptr;
             }
             else
             {
@@ -378,8 +379,15 @@ Result GCodeGeneratorScr::ProcessMenuOkCallback(GCodeGeneratorScr* obj_ptr, void
           // If file was read completely
           if(loaded)
           {
-            // Prescan program to find all global variables and functions
-            if(ths.interpreter.Prescan()) // If prescan successful
+            // Check the program and find how much memory it needs
+            int size = ths.interpreter.CalculateRequiredSize();
+            bool compiled = (size != 0);
+            // Allocate memory for the compiled program
+            if(compiled) compiled = (ths.AllocateCodeBuffer((uint32_t)size) != nullptr);
+            // Compile it, global variables get their default values
+            if(compiled) compiled = ths.interpreter.Compile(ths.p_code, size);
+            // If compiled successfully
+            if(compiled)
             {
               uint32_t i = 0u;
               // Copy string from the real file name(menu text is padded and
@@ -406,13 +414,20 @@ Result GCodeGeneratorScr::ProcessMenuOkCallback(GCodeGeneratorScr* obj_ptr, void
             }
             else
             {
-              // Format error message
-              ths.FormatError(ths.change_box_caption_str, NumberOf(change_box_caption_str));
+              // No error from the interpreter: allocation failed
+              if(ths.interpreter.GetErrorText() == nullptr)
+              {
+                snprintf(ths.change_box_caption_str, NumberOf(change_box_caption_str), "Can't allocate buffer\nfor the script.\n");
+              }
+              else
+              {
+                ths.FormatError(ths.change_box_caption_str, NumberOf(change_box_caption_str));
+              }
               // Display message box with an error
               ths.msg_box.Setup("Error", ths.change_box_caption_str);
               // Show message box with request
               ths.msg_box.Show(10000u);
-              // Prescan failed - release all allocated memory
+              // Compile failed - release all allocated memory
               ths.ReleaseProgramPointer();
             }
           }
@@ -451,6 +466,99 @@ Result GCodeGeneratorScr::ProcessMenuOkCallback(GCodeGeneratorScr* obj_ptr, void
 
   // Return result
   return result;
+}
+
+// *****************************************************************************
+// ***   Private: ProcessAbortCallback function   ******************************
+// *****************************************************************************
+Result GCodeGeneratorScr::ProcessAbortCallback(GCodeGeneratorScr* obj_ptr, void* ptr)
+{
+  Result result = Result::ERR_NULL_PTR;
+
+  // Check pointer
+  if(obj_ptr != nullptr)
+  {
+    // Cast pointer to "this"
+    GCodeGeneratorScr& ths = *obj_ptr;
+    // Only while the script runs: a press that came after it ended(or after
+    // the screen was left) has nothing to abort
+    if(ths.generating)
+    {
+      // No more slices, the paused run is abandoned(the next Execute() or
+      // loading a script ends it)
+      ths.EndGeneration();
+      // Program is incomplete
+      ths.ReleaseOutputPointer();
+    }
+    // All good
+    result = Result::RESULT_OK;
+  }
+
+  // Return result
+  return result;
+}
+
+// *****************************************************************************
+// ***   Private: EndGeneration function   *************************************
+// *****************************************************************************
+void GCodeGeneratorScr::EndGeneration()
+{
+  generating = false;
+  // The box may be hidden already(Abort hides it itself)
+  msg_box.Hide();
+  // Message boxes report to Application again, as set in its Setup()
+  msg_box.SetCallback(&Application::GetInstance());
+}
+
+// *****************************************************************************
+// ***   Private: FinishGeneration function   **********************************
+// *****************************************************************************
+void GCodeGeneratorScr::FinishGeneration(bool success)
+{
+  // Output buffer, its size for the error text
+  char* txt = out_buf;
+  uint32_t size = out_size;
+  // Program generated
+  if(success)
+  {
+    // Save result if it is enabled in settings
+    if(NVM::GetInstance().GetValue(NVM::SAVE_SCRIPT_RESULT))
+    {
+      // File write count
+      UINT wbytes;
+      // Mount SD
+      FRESULT fres = f_mount(&SDFatFS, (TCHAR const*)SDPath, 0);
+      // Open file
+      if(fres == FR_OK) fres = f_open(&SDFile, "Result.nc", FA_CREATE_ALWAYS | FA_WRITE);
+      // If file was opened - write data and close it regardless of the write result
+      if(fres == FR_OK)
+      {
+        // Write data to file
+        fres = f_write(&SDFile, ProgramSender::GetInstance().GetDataBufferPtr(), ProgramSender::GetInstance().GetDataBufferLength(), &wbytes);
+        // Close file even if the write failed to avoid leaking the file handle
+        f_close(&SDFile);
+      }
+    }
+  }
+  else
+  {
+    // If unsuccessful - put error text into the output buffer(the program in
+    // it is incomplete)
+    FormatError(txt, size);
+    // And display message box with it
+    msg_box.Setup("Error", txt);
+    // Show message box with request
+    msg_box.Show(10000u);
+    // The buffer stays owned by this screen and is released when the message
+    // box is dismissed.
+  }
+  // Interpreter is done with the output buffer which belongs to program
+  // sender from now on: clear the pointer so a later variable reset(Cancel)
+  // can't write into it
+  out_buf = nullptr;
+  // Switch to the Program Sender screen if successful. Last: it hides this
+  // screen.
+  if(success) Application::GetInstance().ChangeScreen(ProgramSender::GetInstance());
 }
 
 // *****************************************************************************
@@ -561,7 +669,7 @@ Result GCodeGeneratorScr::ProcessCallback(const void* ptr)
     }
     else
     {
-      // If we have program text(prescan successful)
+      // If we have a program(compiled successfully)
       if(p_text != nullptr)
       {
         // Populate menu with global variables
@@ -678,12 +786,42 @@ char* GCodeGeneratorScr::AllocateProgramBuffer(uint32_t size)
 }
 
 // *****************************************************************************
+// ***   Private: AllocateCodeBuffer   *****************************************
+// *****************************************************************************
+uint32_t* GCodeGeneratorScr::AllocateCodeBuffer(uint32_t size)
+{
+  // Release previous buffer(if any)
+  if(p_code != nullptr)
+  {
+    delete[] p_code;
+    p_code = nullptr;
+  }
+  // Allocate memory for the compiled program: words keep it 4-byte aligned
+  p_code = new(std::nothrow) uint32_t[(size + 3u) / 4u];
+  // Update free memory info
+  Application::GetInstance().UpdateMemoryInfo();
+  // Return result
+  return p_code;
+}
+
+// *****************************************************************************
 // ***   Private: ReleaseProgramPointer   **************************************
 // *****************************************************************************
 void GCodeGeneratorScr::ReleaseProgramPointer()
 {
-  // Output buffer lays after the program. Release it before releasing buffer for program.
+  // Buffers are released in reverse order of allocation, so the heap stays in
+  // one block. Output buffer lays after the compiled program: release it first.
   ReleaseOutputPointer();
+  // Interpreter forgets both buffers
+  interpreter.SetPgmBuffer(nullptr, 0);
+  // If buffer for the compiled program was previously allocated
+  if(p_code != nullptr)
+  {
+    // Delete previously allocated buffer
+    delete[] p_code;
+    // Set pointer to nullptr
+    p_code = nullptr;
+  }
   // If buffer was previously allocated
   if(p_text != nullptr)
   {
@@ -692,8 +830,6 @@ void GCodeGeneratorScr::ReleaseProgramPointer()
     // Set text to nullptr
     p_text = nullptr;
   }
-  // Clear program buffer
-  interpreter.SetPgmBuffer(nullptr, 0);
   // Clear loaded script tab caption
   tabs.SetText(0u, "----", nullptr, Font_10x18::GetInstance());
   // Update free memory info
@@ -959,7 +1095,7 @@ void GCodeGeneratorScr::FormatError(char* buf, uint32_t n)
   // Output stopped because buffer is full
   if(out_overflow)
   {
-    snprintf(buf, n, "Program result doesn't fit into buffer");
+    snprintf(buf, n, "Program result doesn't fit\ninto buffer");
   }
   else if(error_text == nullptr)
   {
@@ -970,10 +1106,19 @@ void GCodeGeneratorScr::FormatError(char* buf, uint32_t n)
   {
     snprintf(buf, n, "%s", error_text);
   }
-  // Error, line number and the line up to the error position
+  // Error, line number and the line up to the error position, each on its own
+  // line of the message box. A long line shows its end: the error is there.
   else
   {
-    snprintf(buf, n, "%s in line %d\n%.*s", error_text, interpreter.GetErrorLine(), interpreter.GetErrorLineLen(), line_ptr);
+    int len = interpreter.GetErrorLineLen();
+    const char* dots = "";
+    if(len > ERROR_LINE_MAX)
+    {
+      dots = "...";
+      line_ptr += len - (ERROR_LINE_MAX - 3);
+      len = ERROR_LINE_MAX - 3;
+    }
+    snprintf(buf, n, "%s\nin line %d:\n%s%.*s", error_text, interpreter.GetErrorLine(), dots, len, line_ptr);
   }
 }
 
@@ -1006,6 +1151,84 @@ bool GCodeGeneratorScr::OutputCallback(void* obj_ptr, const char* fmt, va_list a
 
   return result;
 }
+
+// *****************************************************************************
+// ***   Private: GetAxisPos   *************************************************
+// *****************************************************************************
+template<uint8_t axis> bool GCodeGeneratorScr::GetAxisPos(void* obj_ptr, const int* args, int count, int& ret)
+{
+  // No arguments
+  (void)obj_ptr;
+  (void)args;
+  (void)count;
+  // Position in the units the controller reports
+  ret = GrblComm::GetInstance().GetAxisPosition(axis);
+  // Always successful
+  return true;
+}
+
+// *****************************************************************************
+// ***   Private: GetMetricAxisPos   *******************************************
+// *****************************************************************************
+template<uint8_t axis> bool GCodeGeneratorScr::GetMetricAxisPos(void* obj_ptr, const int* args, int count, int& ret)
+{
+  // No arguments
+  (void)obj_ptr;
+  (void)args;
+  (void)count;
+  // Position in um whatever the controller reports
+  ret = GrblComm::GetInstance().ConvertUnitsToMetric(GrblComm::GetInstance().GetAxisPosition(axis));
+  // Always successful
+  return true;
+}
+
+// *****************************************************************************
+// ***   Private: GetImperialAxisPos   *****************************************
+// *****************************************************************************
+template<uint8_t axis> bool GCodeGeneratorScr::GetImperialAxisPos(void* obj_ptr, const int* args, int count, int& ret)
+{
+  // No arguments
+  (void)obj_ptr;
+  (void)args;
+  (void)count;
+  // Position in 0.0001 inch whatever the controller reports
+  ret = GrblComm::GetInstance().ConvertUnitsToImperial(GrblComm::GetInstance().GetAxisPosition(axis));
+  // Always successful
+  return true;
+}
+
+// *****************************************************************************
+// ***   Private: IsLatheDiameterMode   ****************************************
+// *****************************************************************************
+bool GCodeGeneratorScr::IsLatheDiameterMode(void* obj_ptr, const int* args, int count, int& ret)
+{
+  // No arguments
+  (void)obj_ptr;
+  (void)args;
+  (void)count;
+  // 1 if the lathe X is in diameter(G7)
+  ret = GrblComm::GetInstance().IsLatheDiameterMode() ? 1 : 0;
+  // Always successful
+  return true;
+}
+
+// *****************************************************************************
+// ***   Private: HOST_FUNCTIONS   *********************************************
+// *****************************************************************************
+const LittleC::HostFunctionDesc GCodeGeneratorScr::HOST_FUNCTIONS[] =
+{
+  {"GetAxisPosX",         GetAxisPos<GrblComm::AXIS_X>},
+  {"GetAxisPosY",         GetAxisPos<GrblComm::AXIS_Y>},
+  {"GetAxisPosZ",         GetAxisPos<GrblComm::AXIS_Z>},
+  {"GetMetricAxisPosX",   GetMetricAxisPos<GrblComm::AXIS_X>},
+  {"GetMetricAxisPosY",   GetMetricAxisPos<GrblComm::AXIS_Y>},
+  {"GetMetricAxisPosZ",   GetMetricAxisPos<GrblComm::AXIS_Z>},
+  {"GetImperialAxisPosX", GetImperialAxisPos<GrblComm::AXIS_X>},
+  {"GetImperialAxisPosY", GetImperialAxisPos<GrblComm::AXIS_Y>},
+  {"GetImperialAxisPosZ", GetImperialAxisPos<GrblComm::AXIS_Z>},
+  {"IsLatheDiameterMode", IsLatheDiameterMode}
+};
+const uint32_t GCodeGeneratorScr::HOST_FUNCTIONS_CNT = NumberOf(HOST_FUNCTIONS);
 
 // *****************************************************************************
 // ***   Private constructor   *************************************************

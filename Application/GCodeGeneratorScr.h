@@ -78,9 +78,18 @@ class GCodeGeneratorScr : public IScreen
 
   private:
     static const uint8_t BORDER_W = 4u;
+    // Slice a script runs for in one call: 16 of the 20 ms between calls of
+    // TimerExpired(), the rest stays for the tasks of lower priority(display,
+    // input)
+    static const uint32_t SCRIPT_SLICE_MS = 16u;
+    // Characters of the script line an error shows: one line of the message
+    // box(the screen width less the borders, in the 10 pixel font)
+    static const int ERROR_LINE_MAX = 31;
 
     // Pointer to text buffer used if program loaded completely
     char* p_text = nullptr;
+    // Buffer of the compiled program: bytecode, variables and stack
+    uint32_t* p_code = nullptr;
 
     // Interpreter for C-like language to generate G-Code
     LittleC interpreter;
@@ -93,6 +102,10 @@ class GCodeGeneratorScr : public IScreen
     uint32_t out_pos = 0u;
     // Output didn't fit into buffer
     bool out_overflow = false;
+
+    // Script runs in slices from TimerExpired(), the message box with Abort
+    // is on the screen
+    bool generating = false;
 
     // Pages
     Tabs tabs;
@@ -112,7 +125,7 @@ class GCodeGeneratorScr : public IScreen
     // Object to change numerical parameters
     ChangeValueBox& change_box;
     // Caption for change_box
-    char change_box_caption_str[32u];
+    char change_box_caption_str[80u];
     // Units for change_box
     char change_box_units_str[16u];
 
@@ -129,6 +142,28 @@ class GCodeGeneratorScr : public IScreen
     // ***   Private: ProcessMenuOkCallback function   *************************
     // *************************************************************************
     static Result ProcessMenuOkCallback(GCodeGeneratorScr* obj_ptr, void* ptr);
+
+    // *************************************************************************
+    // ***   Private: ProcessAbortCallback function   **************************
+    // *************************************************************************
+    // * Abort of the message box shown while the script runs. Has its own
+    // * callback: a press queued while the script ends must not reach the
+    // * error box shown after it, or another screen.
+    static Result ProcessAbortCallback(GCodeGeneratorScr* obj_ptr, void* ptr);
+
+    // *************************************************************************
+    // ***   Private: EndGeneration function   *********************************
+    // *************************************************************************
+    // * No more slices: hides the message box with Abort and gives its
+    // * callback back to Application
+    void EndGeneration();
+
+    // *************************************************************************
+    // ***   Private: FinishGeneration function   ******************************
+    // *************************************************************************
+    // * Script ended: the program goes to ProgramSender(and Result.nc), an
+    // * error to the message box
+    void FinishGeneration(bool success);
 
     // *************************************************************************
     // ***   Private: ProcessMenuCancelCallback function   *********************
@@ -149,6 +184,11 @@ class GCodeGeneratorScr : public IScreen
     // ***   Private: ReleaseProgramPointer   **********************************
     // *************************************************************************
     void ReleaseProgramPointer();
+
+    // *************************************************************************
+    // ***   Private: AllocateCodeBuffer   *************************************
+    // *************************************************************************
+    uint32_t* AllocateCodeBuffer(uint32_t size);
 
     // *************************************************************************
     // ***   Private: AllocateOutputBuffer   ***********************************
@@ -219,6 +259,34 @@ class GCodeGeneratorScr : public IScreen
     // ***   Private: OutputCallback   *****************************************
     // *************************************************************************
     static bool OutputCallback(void* obj_ptr, const char* fmt, va_list args);
+
+    // *************************************************************************
+    // ***   Private: GetAxisPos   *********************************************
+    // *************************************************************************
+    // * Host function: position in the units the controller reports
+    template<uint8_t axis> static bool GetAxisPos(void* obj_ptr, const int* args, int count, int& ret);
+
+    // *************************************************************************
+    // ***   Private: GetMetricAxisPos   ***************************************
+    // *************************************************************************
+    // * Host function: position in um
+    template<uint8_t axis> static bool GetMetricAxisPos(void* obj_ptr, const int* args, int count, int& ret);
+
+    // *************************************************************************
+    // ***   Private: GetImperialAxisPos   *************************************
+    // *************************************************************************
+    // * Host function: position in 0.0001 inch
+    template<uint8_t axis> static bool GetImperialAxisPos(void* obj_ptr, const int* args, int count, int& ret);
+
+    // *************************************************************************
+    // ***   Private: IsLatheDiameterMode   ************************************
+    // *************************************************************************
+    // * Host function: 1 if the lathe X is in diameter
+    static bool IsLatheDiameterMode(void* obj_ptr, const int* args, int count, int& ret);
+
+    // Functions scripts can call besides the built-in ones, and their count
+    static const LittleC::HostFunctionDesc HOST_FUNCTIONS[];
+    static const uint32_t HOST_FUNCTIONS_CNT;
 
     // *************************************************************************
     // ***   Private constructor   *********************************************

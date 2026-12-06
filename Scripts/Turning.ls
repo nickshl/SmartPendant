@@ -66,32 +66,32 @@ main()
       // Cutting radius
       x_position += is_outside ? -rough_pass_distance : rough_pass_distance;
       // Move tool to cut position
-      println("G1 X", printfp(x_position, 1000), " F", rough_feed);
+      println("G1 X", fp3(x_position), " F", rough_feed);
       // Make a pass
-      println("G1 Z", printfp(end_z_position, 1000), " F", rough_feed);
+      println("G1 Z", fp3(end_z_position), " F", rough_feed);
       // Move tool away from part(1 mm clearance), not further than start position for inside turn
       retract_x_position = x_position + (is_outside ? 1000 : -1000);
       if(!is_outside && (retract_x_position < start_x_position)) retract_x_position = start_x_position;
-      println("G0 X", printfp(retract_x_position, 1000));
+      println("G0 X", fp3(retract_x_position));
       // Return tool to start point
-      println("G0 Z", printfp(start_z_position, 1000));
+      println("G0 Z", fp3(start_z_position));
     }
     // Set speed for the final pass
     if(finish_speed != 0) println("G97 M3 S", finish_speed);
     // Final pass
     x_position = turn_diameter / 2;
     // Move tool to cut position
-    println("G1 X", printfp(x_position, 1000), " F", finish_feed);
+    println("G1 X", fp3(x_position), " F", finish_feed);
     // Make a pass
-    println("G1 Z", printfp(end_z_position, 1000), " F", finish_feed);
+    println("G1 Z", fp3(end_z_position), " F", finish_feed);
     // Move tool away from part(1 mm clearance), not further than start position for inside turn
     retract_x_position = x_position + (is_outside ? 1000 : -1000);
     if(!is_outside && (retract_x_position < start_x_position)) retract_x_position = start_x_position;
-    println("G0 X", printfp(retract_x_position, 1000));
+    println("G0 X", fp3(retract_x_position));
     // Return tool to start point
-    println("G0 Z", printfp(start_z_position, 1000));
+    println("G0 Z", fp3(start_z_position));
     // Move tool to desired diameter
-    println("G1 X", printfp(x_position, 1000), " F", finish_feed);
+    println("G1 X", fp3(x_position), " F", finish_feed);
 
     // Restore modal state. Spindle state is restored too, so stop it after that.
     println("M72; Restore modal state");

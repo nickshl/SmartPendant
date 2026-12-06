@@ -51,27 +51,27 @@ main()
     if(coolant == 1) println("M7"); // Mist
 
     // Dive to desired depth for Right thread
-    if(thread_direction == 0) println("G1 Z", printfp(-thread_depth, 1000), " F", feed);
+    if(thread_direction == 0) println("G1 Z", fp3(-thread_depth), " F", feed);
     // Lift the head for Left thread to avoid cutting deeper than requested
-    if(thread_direction == 1)  println("G1 Z", printfp(thread_full_depth - thread_depth, 1000), " F", feed);
+    if(thread_direction == 1)  println("G1 Z", fp3(thread_full_depth - thread_depth), " F", feed);
 
     // Approach
-    println("G03 X", printfp(helix_diameter / 2, 1000), " Y0 I", printfp(helix_diameter / 4, 1000)," J0 F", printfp(center_feed, 1000));
+    println("G03 X", fp3(helix_diameter / 2), " Y0 I", fp3(helix_diameter / 4)," J0 F", fp3(center_feed));
 
     // Generate cycle
     for(int threading_progress = 0; threading_progress < thread_depth; threading_progress += thread_pitch)
     {
       // Thread Interpolation
-      println("G3 X0Y0 Z", printfp(thread_direction ? -thread_pitch : thread_pitch, 1000), " I-", printfp(helix_diameter / 2, 1000), " J0 F", printfp(center_feed, 1000));
+      println("G3 X0Y0 Z", fp3(thread_direction ? -thread_pitch : thread_pitch), " I-", fp3(helix_diameter / 2), " J0 F", fp3(center_feed));
     }
 
     // Move back to the center
-    println("G03 X-", printfp(helix_diameter / 2, 1000)," I-", printfp(helix_diameter / 4, 1000)," J0 F", printfp(center_feed, 1000));
+    println("G03 X-", fp3(helix_diameter / 2)," I-", fp3(helix_diameter / 4)," J0 F", fp3(center_feed));
 
     // Dive to initial depth for Right thread
-    if(thread_direction == 0) println("G1 Z", printfp(thread_depth - thread_full_depth, 1000), " F", feed);
+    if(thread_direction == 0) println("G1 Z", fp3(thread_depth - thread_full_depth), " F", feed);
     // Retract to initial position for Left thread
-    if(thread_direction == 1) println("G1 Z", printfp(thread_depth, 1000), " F", feed);
+    if(thread_direction == 1) println("G1 Z", fp3(thread_depth), " F", feed);
 
     // Restore modal state. Spindle state is restored too, so stop it after that.
     println("M72; Restore modal state");

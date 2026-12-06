@@ -48,7 +48,7 @@ main()
     if(drill_progress != 0)
     {
       // Output line for fast dive to drilled depth minus clearance
-      println("G0 Z", printfp(-(drill_progress - clearance), 1000));
+      println("G0 Z", fp3(-(drill_progress - clearance)));
       // Start applying clearance after first iteration
       drill_step_distance = stepover + clearance;
     }
@@ -63,9 +63,9 @@ main()
       drill_step_distance = (drill_distance % stepover) + clearance;
     }
     // Drill piece
-    println("G1 Z", printfp(-(drill_step_distance), 1000), " F", feed);
+    println("G1 Z", fp3(-(drill_step_distance)), " F", feed);
     // Rapid move out to clear chips
-    println("G0 Z", printfp(drill_progress, 1000));
+    println("G0 Z", fp3(drill_progress));
   }
 
   // Restore modal state. Spindle state is restored too, so stop it after that.

@@ -14,7 +14,11 @@
 #include <iterator>
 #include <string>
 #include <vector>
-#include "menu.h" // GrblComm.h and Little-C.h come with it; Little-C.h has no include guard
+#include "menu.h" // GrblComm.h and Little-C.h come with it
+
+// Slice of Execute()/Continue() in VM instructions: odd, so pauses fall in
+// different places of the loops
+static const uint32_t SLICE = 997u;
 
 // Controller side of the UART: lines queued here are read by GrblComm::PollSerial()
 struct ControllerUart : IUart {
@@ -124,9 +128,19 @@ int main(int argc, char** argv) {
   GCodeGeneratorScr gen;
   LittleC& interpreter = gen.interpreter;
   interpreter.SetPgmBuffer(source.data(), source.size());
-  // Like on the pendant: Setup() sets the callback, there is no output buffer during prescan
+  // Like on the pendant: Setup() sets the callback and the host functions, there
+  // is no output buffer while the script is loaded
   interpreter.SetOutput(GCodeGeneratorScr::OutputCallback, &gen);
-  if(!interpreter.Prescan()) { gen.FormatError(output.data(), output.size()); std::cerr << output.data() << "\n"; return 3; }
+  interpreter.SetHostFunctions(GCodeGeneratorScr::HOST_FUNCTIONS, GCodeGeneratorScr::HOST_FUNCTIONS_CNT, &gen);
+  // Load: required size, buffer, compile(global initializers run)
+  std::vector<uint32_t> code;
+  int size = interpreter.CalculateRequiredSize();
+  bool loaded = (size != 0);
+  if(loaded) {
+    code.resize((size + 3) / 4);
+    loaded = interpreter.Compile(code.data(), size);
+  }
+  if(!loaded) { gen.FormatError(output.data(), output.size()); std::cerr << output.data() << "\n"; return 3; }
 
   int cnt = interpreter.GetGlobalVariablesCnt();
   for(auto& s : sets) {
@@ -140,7 +154,7 @@ int main(int argc, char** argv) {
   }
 
   // Generate, as many times as asked. Like on the pendant the script isn't
-  // prescanned again: what it did to its global variables stays.
+  // compiled again: what it did to its global variables stays.
   if(generate < 0) generate = menu ? 0 : 1;
   for(int n = 0; n < generate; n++) {
     // What AllocateOutputBuffer() does with the buffer ProgramSender gives
@@ -149,7 +163,11 @@ int main(int argc, char** argv) {
     gen.out_size = output.size();
     gen.out_pos = 0u;
     gen.out_overflow = false;
-    if(!interpreter.Execute()) { gen.FormatError(output.data(), output.size()); std::cerr << output.data() << "\n"; return 3; }
+    // In slices like on the pendant, here of VM instructions: every slice ends
+    // in a pause at a different place of the script
+    bool ok = interpreter.Execute(SLICE);
+    while(ok && interpreter.IsRunning()) ok = interpreter.Continue(SLICE);
+    if(!ok) { gen.FormatError(output.data(), output.size()); std::cerr << output.data() << "\n"; return 3; }
     gen.out_buf = nullptr;
   }
 

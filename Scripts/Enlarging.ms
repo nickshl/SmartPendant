@@ -59,13 +59,13 @@ main()
       // Find new I value for the first arc
       center = enlarge_progress / 2;
       // Arc(half circle) with enlarge operation.
-      println(direction ? "G3" : "G2", " I", printfp(center, 1000), " X", printfp(enlarge_progress, 1000), " F", printfp(center_feed(enlarge_progress), 1000));
+      println(direction ? "G3" : "G2", " I", fp3(center), " X", fp3(enlarge_progress), " F", fp3(center_feed(enlarge_progress)));
       // Increase diameter by stepover
       enlarge_progress += stepover;
       // Find new I value for the second arc
       center = enlarge_progress / 2;
       // Arc(half circle)
-      println(direction ? "G3" : "G2", " I-", printfp(center, 1000), " X-", printfp(enlarge_progress, 1000), " F", printfp(center_feed(enlarge_progress), 1000));
+      println(direction ? "G3" : "G2", " I-", fp3(center), " X-", fp3(enlarge_progress), " F", fp3(center_feed(enlarge_progress)));
     }
 
     // Find diameter of last enlarge arc - we need to add radius of current circle and radius of desired circle.
@@ -73,16 +73,16 @@ main()
     // Find new I value for the last enlarge arc
     center = enlarge_progress / 2;
     // Last enlarge arc(half circle)
-    println(direction ? "G3" : "G2", " I", printfp(center, 1000), " X", printfp(enlarge_progress, 1000), " F", printfp(center_feed(enlarge_progress), 1000));
+    println(direction ? "G3" : "G2", " I", fp3(center), " X", fp3(enlarge_progress), " F", fp3(center_feed(enlarge_progress)));
 
     // Find new I value for the final circle
     center = hole_diameter_corrected / 2;
     // Do full circle with desired diameter
-    println(direction ? "G3" : "G2", " I-", printfp(center, 1000), " X-", printfp(hole_diameter_corrected, 1000), " F", printfp(center_feed(hole_diameter_corrected), 1000));
-    println(direction ? "G3" : "G2", " I", printfp(center, 1000), " X", printfp(hole_diameter_corrected, 1000), " F", printfp(center_feed(hole_diameter_corrected), 1000));
+    println(direction ? "G3" : "G2", " I-", fp3(center), " X-", fp3(hole_diameter_corrected), " F", fp3(center_feed(hole_diameter_corrected)));
+    println(direction ? "G3" : "G2", " I", fp3(center), " X", fp3(hole_diameter_corrected), " F", fp3(center_feed(hole_diameter_corrected)));
 
     // Return to center
-    println("G0 X", printfp(-center, 1000));
+    println("G0 X", fp3(-center));
 
     // Restore modal state. Spindle state is restored too, so stop it after that.
     println("M72; Restore modal state");

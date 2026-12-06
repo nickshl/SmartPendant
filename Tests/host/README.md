@@ -6,7 +6,7 @@ checkout with the `DevCore` submodule.
 
 | command | what it checks | time |
 |---|---|---|
-| `python3 Tests/host/run.py` | interpreter, communication layer, streaming timer(P1 regression checks) and settings storage | ~30 s |
+| `python3 Tests/host/run.py` | interpreter, communication layer, streaming timer(P1 regression checks) and settings storage | ~1 min |
 | `python3 Tests/host/script_checks.py` | G-code produced by the scripts in `Scripts/` | ~30 s |
 | `python3 Tests/host/script_mutations.py` | that `script_checks.py` is able to fail | 5-10 min |
 
@@ -31,7 +31,7 @@ What to run after a change:
 | `UsbCdcUart.*` | `run.py` |
 | `DevCore/Math/Decimal32.h` | `run.py` and `script_checks.py` |
 | `NVM.*` | `run.py`, then again with other seeds(`NVM_SEED`) |
-| menu comment parser in `GCodeGeneratorScr.cpp` | `script_checks.py` |
+| menu comment parser or host functions(position getters) in `GCodeGeneratorScr.cpp` | `script_checks.py` and `run.py` |
 | `script_checks.py` itself | `script_checks.py` and `script_mutations.py` |
 
 `sender.h` and `stubs/` are doubles of the firmware: `sender.h` mirrors the
@@ -93,7 +93,11 @@ traced at all. The other checks still run. With `-k` the last line is
 `script_runner.cpp` runs one script the way the pendant does. Nothing a script
 touches is a test double:
 
-- the interpreter is the real `Little-C.cpp`;
+- the interpreter is the real `Little-C.cpp`, run in slices like on the
+  pendant(`Execute()`, then `Continue()` until it ends; here 997 VM instructions
+  a slice instead of milliseconds), and the position getters are
+  the pendant's host functions(`HOST_FUNCTIONS`), taken out of
+  `GCodeGeneratorScr.cpp` with the menu parser;
 - positions reach the script through the real `GrblComm`: the runner feeds
   `[AXS:3:XYZ]`, `$13=0|1` and a status report(`<Idle|WPos:...|D:0>`) into
   `PollSerial()`, so `$13`, diameter mode and `WPos` versus `MPos` + `WCO`
@@ -108,8 +112,9 @@ UndefinedBehaviorSanitizer, used for everything but the sweeps - the menu,
 the limits, the common checks - and an `-O2` one for the parameter sweeps of
 the single scripts, which run several thousand programs.
 
-Like the pendant, the runner prescans the script once and then presses
-Generate: global variables keep what the script did to them.
+Like the pendant, the runner loads the script once(`CalculateRequiredSize()`,
+a buffer of that size, `Compile()`) and then presses Generate: global
+variables keep what the script did to them.
 
 ### Checks
 
@@ -120,14 +125,15 @@ The first twelve treat all scripts alike; the rest know one script each.
 | `structure` | `Scripts/` holds exactly the scripts listed in `LATHE`, `MILL` and `VARIANTS`. For every script and parameter set in `VARIANTS`, and for every value of "Coolant": every line is one of `ALLOWED`(so no `G53`, `G95`, `G92`, second `M70`, ...) and stays within 80 characters with the longest coordinates; the program starts with `M70`; sets `G21`, `G94`, `G40`, `G50` and one of `G90`/`G91` before the first move(lathe also one of `G7`/`G8`, a program with arcs also `G17`), each once, none after the first move; every feed move has a positive `F` on its line; the spindle is started only by `M3 S<rpm>`(mill) or `G97 M3 S<rpm>`(lathe), with the speed parameters in their order, before the first cut, never when the parameter is 0; coolant is `M8`, `M7` or nothing as "Coolant" says, before the first cut; exactly one `M72` after the last move, followed only by `M9`(required if coolant was on) and `M5`, and neither of them earlier |
 | `menu_fields` | Every parameter comment has all its fields(`Label; scaler; units; min; max` or `Label; 0; value; value; ...`) and the menu reads them back as written - a label over 23 or units over 7 characters are cut; the label has the words of the variable name(`rough_feed` is "Rough Feed"; "position" may be left out); scaler goes with the units(`mm` 1000, `mm/min`, `rpm`, `cnt` 1); default is inside min..max; a speed with minimum 0 defaults to 0; label and value fit the 32 character menu row with a space between them, for every enum value and for the minimum, default and maximum of a number |
 | `menu_parser` | Comments a user may write by mistake - a label, units or enum value that is too long, missing fields, no comment - are cut to what the menu holds without writing past a buffer |
-| `menu_limits` | Every number at its menu minimum and maximum(the rest at defaults) gives a program or the "job too big" message of the token budget or the output buffer; no other script error, no crash, no integer overflow, no zero feed |
+| `menu_limits` | Every number at its menu minimum and maximum(the rest at defaults) gives a program or the "job too big" message of the output buffer; no other script error, no crash, no integer overflow, no zero feed |
 | `parameters_kept` | Generate leaves every parameter as the user set it, and pressing it twice gives the same program |
 | `controller_independence` | Same physical position gives the identical program when the controller reports mm or inches, radius or diameter |
 | `work_offset` | Same program when it reports `MPos` + `WCO`(the grblHAL default) instead of `WPos`, in mm and in inches |
 | `position_reading` | The pendant reads exactly the counts the controller printed, as `WPos` and as `MPos` + `WCO`, in mm and in inches, for numbers no binary float can hold; a number printed with fewer decimals than usual is the same number(12.7 is 12.700), one with more is cut, as `Decimal32` does everywhere |
 | `unit_getters` | `GetAxisPos…()`, `GetMetricAxisPos…()`, `GetImperialAxisPos…()` for X, Y and Z, each with its own value, on a metric and on an inch controller, rounding to nearest |
-| `large_jobs` | A big job fits the interpreter's token budget(`TOKEN_BUDGET`) |
+| `large_jobs` | A big job runs to the end in slices and gives a whole program |
 | `bad_parameters` | A step of zero, which the menu can't produce, ends in a script error, not in a crash, a sanitizer report or a hang |
+| `error_messages` | An error fits the message box: the message, "in line N:" and the end of the script line up to the error, each at most 31 characters; every interpreter message fits |
 | `grblhal` | Optional, see below |
 | `drilling` | Only Z moves; hole reaches the depth and no deeper; as many pecks as the stepover asks for, none longer; every feed move is downward at "Drill feed", whatever "Speed" is; every rapid back into the hole stops "Dive clearance" above its bottom, every retract goes to the start |
 | `enlarging` | Nothing is generated if the endmill doesn't fit; the program is half circles in the asked direction and one rapid back to the center; no arc cuts wider than the stepover and there aren't more arcs than it asks for; the last two make a full circle on the hole diameter and nothing reaches further; arc feed is reduced so that the tool edge moves at "Feed", up to the largest feed, and never rounds down to 0 |
@@ -407,9 +413,49 @@ Covered behaviors:
 - `Decimal32::FromString()` reports how many characters a number took and
   leaves the value alone when there is none; `ToFixedPoint()` gives exact
   counts, cuts extra decimals and clamps.
-- Switch return/break/continue, case fall-through, and error propagation.
-- Infinite while/for/do loops and continue-through-switch terminate with a
-  budget error. A following execution receives a fresh budget.
+- The interpreter(`interpreter_tests()`): control flow, switch and
+  fall-through, slices(every script of the tests runs in slices of 1 and of
+  1000 VM instructions; a clock that wraps around; `Continue()` with nothing
+  paused; every call that ends a paused run; globals set while paused),
+  the execution budget of global initializers and resets, every
+  operator with C precedence, associativity and short circuit,
+  wrapping `int` arithmetic, signed `char`, escapes, hexadecimal numbers,
+  `fp1()`...`fp9()` formatting(negative values, values below 10^N, `INT_MIN`,
+  every N), output through the callback(text never a format, pieces of at
+  most 100 characters, "Output aborted"), every compile and runtime error with
+  its line and the line up to the error, host functions of every kind and
+  result type(typed and any number of arguments, strings through
+  `GetString()`, `char`, `void` and fixed-point results), global variables
+  (initializers calling later functions, reset, comments), the buffer
+  (`CalculateRequiredSize()` is exactly what `Compile()` uses: the test allocates
+  exactly that and AddressSanitizer watches the end; one byte less, a
+  misaligned buffer and a text changed after `CalculateRequiredSize()` fail
+  cleanly), the
+  stack(it is last in the buffer, so a push past its end is caught: a
+  long non-recursive chain, recursion up to `#recursion_depth` and far past it,
+  deep recursion without it, `main()` calling itself, recursion in a global
+  initializer, the reserve growing with the depth and none at 0), the
+  directives(in different places, repeated, every error with its line,
+  `#private` hiding globals from every getter and setter, private globals
+  initialized again before every run with the current parameters, their
+  output and errors part of the run, in slices too), every limit at its boundary with its own message(globals,
+  functions, locals, host functions, program text and bytecode over 64 KB),
+  errors cleared by every call, calls out of order.
+- Interpreter fuzzing(`interpreter_fuzz()`): the bundled scripts and a script
+  with both directives and recursion, with
+  characters and tokens deleted, duplicated, swapped and inserted, and random
+  token soup, run in slices of random size and abandoned paused after about
+  4,000,000 VM instructions. Every input ends in output, an error with its
+  position inside the text or a paused run; no crash, no sanitizer report,
+  no hang(10 s per case). 3000 cases
+  by default; `LITTLEC_FUZZ_SEED` and `LITTLEC_FUZZ_COUNT` choose others. A
+  clean run with one seed proves less than it looks like: after a change in
+  `Little-C.*` run other seeds as well, with more cases:
+  `LITTLEC_FUZZ_SEED=7 LITTLEC_FUZZ_COUNT=40000 python3 Tests/host/run.py`. A
+  case that hangs is written to `fuzz_hang.c`.
+- `Little-C.cpp` alone, with standard headers only, builds without warnings
+  (`-Wall -Wextra -Werror`, C++14) with GCC and Clang, with 16 and 32 bit
+  addresses and without the execution budget.
 - All bundled scripts generate identical output to the baseline.
 
 The last item compares the interpreter of the working tree with the one of a
@@ -423,9 +469,16 @@ name the commit before it to compare across the change:
 BASELINE_REF=1f45c2e python3 Tests/host/run.py
 ```
 
-The baseline interpreter must know every built-in the scripts call: a
+The baseline interpreter must know every function the scripts call: a
 `BASELINE_REF` older than the `GetMetricAxisPos…` getters fails on any script
-that uses them.
+that uses them. A baseline without `fp1()`...`fp9()` gets them as wrappers of
+`printfp()` in front of each script(`void fp3(int x) { printfp(x, 1000); }`):
+its `print()` runs `printfp()` while it goes through its arguments, so the
+output is the same. Only successful output is compared - the line numbers of
+the baseline's errors are shifted by the wrappers. `scripts.cpp` picks the
+API of the baseline by overloads: `SetHostFunctions()`(this interpreter, the
+pendant's host functions registered), `SetOutput()`(the output callback, the
+getters built in) or the output buffer(`SetOutputBuf()`).
 
 ## Settings storage(`nvm.cpp`, part of `run.py`)
 
@@ -490,16 +543,17 @@ loss leaves in a page are for the bench. Two entries with one ID in
 
 Host tests do not emulate DMA timing, interrupts, task preemption, physical
 buttons, or SD hardware. ARM-specific `%ld` formatting assumes 32-bit `long`;
-host format warnings are suppressed. The paths the scripts use(`printfp()`,
+host format warnings are suppressed. The paths the scripts use(`fp3()`,
 menu values) print correctly on a 64-bit host and are covered by
-`script_checks.py`; the rest is not tested. The output buffer on the pendant is
+`script_checks.py`; the rest is not tested. The interpreter's own formats
+build without warnings for the ARM target(its `uint32_t` is `unsigned long`). The output buffer on the pendant is
 the largest free heap block, on the host it is 1 MB: a program that fits here
 may still be too big for the device. `script_runner` writes through the
 pendant's own output callback and error message code(extracted from
 `GCodeGeneratorScr.cpp` with the menu parser), `scripts.cpp` and
-`regression.cpp` through callbacks of their own. `scripts.cpp` also builds
-against a `BASELINE_REF` interpreter that still has the old output buffer
-(`SetOutputBuf()`).
+`regression.cpp` through callbacks of their own. The interpreter's native
+stack and its speed on the pendant are not measured here: the stack per
+nesting level is measured with `-fstack-usage`(see `Little-C.h`).
 
 `script_checks.py` checks each parameter over a range with the others at a
 few values, not every combination, and it knows the eight bundled scripts:

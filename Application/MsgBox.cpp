@@ -76,6 +76,24 @@ Result MsgBox::Setup(const char* title, const char* text, uint8_t title_scale)
 }
 
 // *****************************************************************************
+// ***   Public: SetLeftButton function   **************************************
+// *****************************************************************************
+void MsgBox::SetLeftButton(const char* label)
+{
+  // Label of the button(only can be changed if button isn't shown)
+  if(!left_btn.IsShow()) left_btn.SetString(label);
+}
+
+// *****************************************************************************
+// ***   Public: SetRightButton function   *************************************
+// *****************************************************************************
+void MsgBox::SetRightButton(const char* label)
+{
+  // Label of the button(only can be changed if button isn't shown)
+  if(!right_btn.IsShow()) right_btn.SetString(label);
+}
+
+// *****************************************************************************
 // ***   Set callback function   ***********************************************
 // *****************************************************************************
 void MsgBox::SetCallback(AppTask* task, CallbackPtr func, void* param)
@@ -95,11 +113,11 @@ Result MsgBox::Show(uint32_t z)
   // SHow list
   list.Show(z+1);
 
-  // Soft Buttons
+  // Soft Buttons, the ones with a label
   if(!modal)
   {
-    left_btn.Show(z+2);
-    right_btn.Show(z+3);
+    if((left_btn.GetString() != nullptr) && (left_btn.GetString()[0] != '\0')) left_btn.Show(z+2);
+    if((right_btn.GetString() != nullptr) && (right_btn.GetString()[0] != '\0')) right_btn.Show(z+3);
   }
 
   // Set encoder callback handler
@@ -179,7 +197,7 @@ Result MsgBox::ProcessButtonCallback(MsgBox* obj_ptr, void* ptr)
       InputDrv::ButtonCallbackData btn = *((InputDrv::ButtonCallbackData*)ptr);
 
       // Left button
-      if(btn.btn == InputDrv::BTN_LEFT)
+      if((btn.btn == InputDrv::BTN_LEFT) && ths.left_btn.IsShow())
       {
         // Set state of left soft button on the screen
         ths.left_btn.SetPressed(btn.state);
@@ -190,8 +208,8 @@ Result MsgBox::ProcessButtonCallback(MsgBox* obj_ptr, void* ptr)
           ProcessButtonCallback(obj_ptr, &ths.left_btn);
         }
       }
-      // Right button - Reset values or send Stop command to GRBL if in movement
-      else if(btn.btn == InputDrv::BTN_RIGHT)
+      // Right button
+      else if((btn.btn == InputDrv::BTN_RIGHT) && ths.right_btn.IsShow())
       {
         // Set state of right soft button on the screen
         ths.right_btn.SetPressed(btn.state);

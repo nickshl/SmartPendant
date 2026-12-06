@@ -1,4 +1,8 @@
 #include <cassert>
+#include <vector>
+#include <cstring>
+#include <unistd.h>
+#include <csignal>
 #include <cmath>
 #include <cstdio>
 #include <iostream>
@@ -939,53 +943,162 @@ struct Output {
   }
 };
 
+// Host functions for the interpreter tests
+static bool HostTwice(void*, const int* args, int count, int& ret) { assert(count == 1); ret = args[0] * 2; return true; }
+static bool HostSum(void* obj, const int* args, int count, int& ret) { assert(obj == (void*)&HostSum); ret = 0; for(int i = 0; i < count; i++) ret += args[i]; return true; }
+static bool HostFail(void*, const int*, int, int& ret) { ret = 0; return false; }
+static const LittleC::HostFunctionDesc HOST_TEST[] = {{"twice", HostTwice, 1}, {"sum3", HostSum, 3}, {"fail", HostFail}};
+
+// Host functions of every kind and result type. obj_ptr is the interpreter,
+// for GetString().
+static std::string host_log;
+static bool HostLog(void* obj, const int* args, int count, int& ret) { // typed, any count
+  char text[64];
+  for(int i = 0; i < count; i++) {
+    int value = args[2 * i], type = args[2 * i + 1];
+    if(type == LittleC::T_STR) { assert(static_cast<LittleC*>(obj)->GetString(value, text, sizeof(text)) >= 0); host_log += std::string("s:") + text; }
+    else host_log += std::string(type == LittleC::T_CHAR ? "c:" : type == LittleC::T_INT ? "i:" : "f" + std::to_string(type - LittleC::T_INT) + ":") + std::to_string(value);
+    host_log += " ";
+  }
+  ret = count;
+  return true;
+}
+static bool HostMax(void*, const int* args, int count, int& ret) { // int values, any count
+  ret = count ? args[0] : 0;
+  for(int i = 1; i < count; i++) if(args[i] > ret) ret = args[i];
+  return true;
+}
+static bool HostLen(void* obj, const int* args, int count, int& ret) { // one string
+  char text[4];
+  assert(count == 1);
+  ret = static_cast<LittleC*>(obj)->GetString(args[0], text, sizeof(text)); // cut to 3 characters
+  host_log += std::string("len:") + text + " ";
+  return ret >= 0;
+}
+static bool HostChar(void*, const int* args, int, int& ret) { ret = args[0] + 256 + 1; return true; } // char result
+static bool HostVoid(void*, const int* args, int, int& ret) { host_log += "void:" + std::to_string(args[0]) + " "; ret = 99; return true; }
+static bool HostFixed(void*, const int* args, int, int& ret) { ret = args[0] * 1000 + 250; return true; } // fp3 result
+static const LittleC::HostFunctionDesc HOST_KINDS[] = {
+  {"log", HostLog, LittleC::ANY_ARGS, LittleC::ARGS_TYPED, LittleC::T_INT},
+  {"maxof", HostMax, LittleC::ANY_ARGS},
+  {"len", HostLen, 1, LittleC::ARGS_STRING},
+  {"next", HostChar, 1, LittleC::ARGS_VALUES, LittleC::T_CHAR},
+  {"note", HostVoid, 1, LittleC::ARGS_VALUES, LittleC::T_VOID},
+  {"mm", HostFixed, 1, LittleC::ARGS_VALUES, LittleC::T_FP3},
+  {"bad", HostFixed, 1, LittleC::ARGS_VALUES, LittleC::T_STR}};
+
 void interpreter_tests() {
   LittleC interpreter;
   Output out;
   interpreter.SetOutput(Output::Append, &out);
+  interpreter.SetHostFunctions(HOST_TEST, 3, (void*)&HostSum);
   std::vector<char> program;
+  // Buffer of exactly the required size: AddressSanitizer catches any write past it
+  void* buf = nullptr;
+  int size = 0;
+  auto release = [&]() { ::operator delete(buf); buf = nullptr; };
+  auto error = [&]() { return std::string(interpreter.GetErrorText() ? interpreter.GetErrorText() : ""); };
+  auto line = [&]() { return interpreter.GetErrorLinePtr() ? std::string(interpreter.GetErrorLinePtr(), interpreter.GetErrorLineLen()) : std::string("<none>"); };
+  // Required size, buffer, compile: false on any error
   auto load = [&](const std::string& source) {
     program.assign(source.begin(), source.end()); program.push_back(0);
     interpreter.SetPgmBuffer(program.data(), program.size());
-    out.text.clear(); out.calls = 0;
+    out.text.clear(); out.calls = 0; host_log.clear();
+    release();
+    size = interpreter.CalculateRequiredSize();
+    bool ok = (size != 0);
+    if(ok) {
+      buf = ::operator new(size);
+      ok = interpreter.Compile(buf, size);
+    }
+    return ok;
   };
-  auto error = [&]() { return std::string(interpreter.GetErrorText() ? interpreter.GetErrorText() : ""); };
-  auto line = [&]() { return std::string(interpreter.GetErrorLinePtr(), interpreter.GetErrorLineLen()); };
+  int failures = 0;
+  auto fail = [&](const std::string& source, const std::string& actual) {
+    std::cerr << "Script failed: " << source << "\nActual: " << actual << " | " << error() << " | line " << interpreter.GetErrorLine() << ": " << line() << '\n';
+    failures++;
+  };
+  // Runs main() in slices of VM instructions(1 pauses before every one)
+  // until it ends, or stops it after about 4,000,000 instructions: the error
+  // is then "<running>"
+  std::string run_error;
+  auto exec = [&](uint32_t slice) {
+    bool ok = interpreter.Execute(slice);
+    uint32_t used = slice;
+    while(ok && interpreter.IsRunning() && (used < 4000000u)) {
+      ok = interpreter.Continue(slice);
+      used += slice;
+    }
+    run_error = interpreter.IsRunning() ? "<running>" : error();
+    return ok && !interpreter.IsRunning();
+  };
+  // Expected output, or expected error of compiling or running: once in
+  // slices of 1 unit and once in slices of 1000, the same both times
   auto run = [&](const std::string& source, bool expected, const std::string& output) {
-    load(source);
-    assert(interpreter.Prescan());
-    bool success = interpreter.Execute();
-    if(success != expected || (expected ? (out.text != output || interpreter.GetErrorText() != nullptr) : error() != output)) {
-      std::cerr << "Script failed: " << source << "\nActual: " << success << " " << out.text << " " << error() << '\n';
-      std::abort();
+    for(uint32_t slice : {1u, 1000u}) {
+      bool success = load(source) && exec(slice);
+      if(!interpreter.IsRunning()) run_error = error();
+      if(success != expected || (expected ? (out.text != output || interpreter.GetErrorText() != nullptr) : run_error != output)) fail(source, out.text);
     }
   };
+  // Expected error with its line and the line up to the error position
+  auto err = [&](const std::string& source, const std::string& message, int line_number, const std::string& text) {
+    for(uint32_t slice : {1u, 1000u}) {
+      bool success = load(source) && exec(slice);
+      if(success || error() != message || interpreter.GetErrorLine() != line_number || line() != text) fail(source, out.text);
+    }
+  };
+
+  // Control flow
   run("int f(){switch(1){case 1:return 7;print(99);break;}return 9;}main(){print(f());}", true, "7");
   run("main(){switch(1){case 1:{print(1);break;print(9);}print(8);}print(2);}", true, "12");
   run("main(){switch(1){case 1:print(1);case 2:print(2);break;default:print(9);}print(3);}", true, "123");
   run("main(){switch(3){case 1:print(9);break;default:print(1);}print(2);}", true, "12");
   run("main(){for(int i=0;i<3;i++){switch(i){case 1:continue;default:print(i);}print(9);}}", true, "0929");
   run("main(){switch(1){case 1:print(1/0);print(9);break;}}", false, "Division by zero");
-  run("main(){while(1){}}", false, "Script execution limit exceeded");
-  run("main(){for(;;){}}", false, "Script execution limit exceeded");
-  run("main(){do {} while(1);}", false, "Script execution limit exceeded");
-  run("main(){while(1){switch(1){case 1:continue;}}}", false, "Script execution limit exceeded");
+  run("main(){int i;for(i=0;i<5;i++){switch(i){default:print(i);case 2:continue;case 3:break;}print(i);}}", true, "0134");
+  run("main(){switch(5){case 1:print(1);}print(2);}", true, "2");
+  run("main(){switch(2){default:print(0);case 1:print(1);break;case 2:print(2);}}", true, "2");
+  run("main(){switch(7){default:print(0);case 1:print(1);break;case 2:print(2);}}", true, "01");
+  run("main(){switch(-3){case 1+2:print(1);break;case -3:print(2);break;case 'a':print(3);}}", true, "2");
+  run("main(){switch(97){case 1?2:3:print(1);break;case 'a':print(3);}}", true, "3");
+  run("main(){int i=0;while(1){switch(i){case 0:i++;continue;}break;}print(i);}", true, "1");
+  run("main(){int i=0;do{i++;if(i<3)continue;print(i);}while(i<5);}", true, "345");
+  run("main(){int i,j;for(i=0,j=10;i<j;i+=3,j-=3)print(i,\" \",j,\" \");}", true, "0 10 3 7 ");
+  run("main(){int i=0;for(;;){if(++i>3)break;}print(i);}", true, "4");
+  run("main(){int i=0;for(;i<3;)i++;print(i);}", true, "3");
+  run("main(){int s=0;for(int i=0;i<10;i++){if(i%2)continue;s+=i;}print(s);}", true, "20");
+  run("main(){for(int i=0;i<2;i++)for(int j=0;j<2;j++)print(i,j);}", true, "00011011");
+  run("main(){int n=0;while(n<5)n++;do n--;while(n>2);print(n);}", true, "2");
+  run("main(){if(0)print(1);else if(0)print(2);else print(3);if(1)if(0)print(4);else print(5);}", true, "35");
+  run("main(){while(1){}}", false, "<running>");
+  run("main(){for(;;){}}", false, "<running>");
+  run("main(){do {} while(1);}", false, "<running>");
+  run("main(){while(1){switch(1){case 1:continue;}}}", false, "<running>");
+  run("int f(){return f()+1;}main(){f();}", false, "Script stack overflow");
   run("main(){print(42);}", true, "42"); // A failed run must not poison the next one.
-  run("int f(){return f();}main(){f();}", false, "Nesting is too deep");
   {
     load("int loop=0; int f(){while(loop){} return 1;} int g=f(); main(){print(g);}");
-    assert(interpreter.Prescan());
+    assert(interpreter.GetErrorText() == nullptr);
     assert(interpreter.SetGlobalVariableValue(0, 1));
     assert(!interpreter.ResetGlobalVariableValue(1));
     assert(error() == "Script execution limit exceeded");
     assert(interpreter.SetGlobalVariableValue(0, 0));
     assert(interpreter.ResetGlobalVariableValue(1));
     assert(interpreter.GetErrorText() == nullptr);
-    // A runaway global initializer must also stop during prescan.
-    program[9] = '1'; // Change the source initializer loop=0 to loop=1.
-    interpreter.SetPgmBuffer(program.data(), program.size());
-    assert(!interpreter.Prescan());
+    // Every initializer has a budget of its own: two that take more than
+    // half of it each(about 7 instructions an iteration) compile
+    assert(load("int f(int n){int i=0;while(i<n)i++;return i;} int a=f(85000); int b=f(85000); main(){print(a+b);}"));
+    assert(interpreter.Execute() && out.text == "170000");
+    assert(!load("int f(int n){int i=0;while(i<n)i++;return i;} int a=f(150000); main(){}"));
     assert(error() == "Script execution limit exceeded");
+    assert(load("int loop=0; int f(){while(loop){} return 1;} int g=f(); main(){print(g);}"));
+    // A runaway global initializer must also stop while compiling.
+    std::string source(program.data());
+    source[9] = '1'; // Change the source initializer loop=0 to loop=1.
+    assert(!load(source));
+    assert(error() == "Script execution limit exceeded");
+    assert(interpreter.GetGlobalVariablesCnt() == 0); // Not compiled: no parameters
   }
   std::cout << "Interpreter control-flow and execution-budget tests passed\n";
 
@@ -993,13 +1106,42 @@ void interpreter_tests() {
   run("main(){print(\"100%d %s %n\");puts(\"a%%b\");putch(37);}", true, "100%d %s %na%%b\n%");
   // Every output function and argument type
   run("main(){char c=65;print(\"G1 X\",12,\" \",c);println();println(-3);putch(66);}", true, "G1 X12 A\n-3\nB");
-  run("main(){printfp(-1234,1000);print(\" \");printfp(5,100);print(\" \");printfp(-5,100);print(\" \");printfp(7,1);}", true, "-1.234 0.05 -0.05 7");
-  run("main(){printfp(1,30);}", false, "Parameter error");
+  run("main(){print(putch(67)+1);}", true, "C68");
+  run("main(){println(\"a\", 1, 'b');println();print(\"x\");}", true, "a1b\n\nx");
+  run("main(){print(1 ? \"G3\" : \"G2\", 0 ? \"G3\" : \"G2\");}", true, "G3G2");
+  // Fixed-point: sign, integer part, exactly N decimals; every N, INT_MIN
+  run("main(){print(fp3(-1234),\" \",fp2(5),\" \",fp2(-5),\" \",fp1(7),\" \",fp3(-50),\" \",fp3(-1500),\" \",fp3(0));}", true, "-1.234 0.05 -0.05 0.7 -0.050 -1.500 0.000");
+  run("main(){int m=-2147483647-1;print(fp1(m),\" \",fp2(m),\" \",fp3(m),\" \",fp4(m),\" \",fp5(m),\" \",fp6(m),\" \",fp7(m),\" \",fp8(m),\" \",fp9(m));}", true,
+      "-214748364.8 -21474836.48 -2147483.648 -214748.3648 -21474.83648 -2147.483648 -214.7483648 -21.47483648 -2.147483648");
+  run("main(){int m=2147483647;print(fp9(m),\" \",fp9(1),\" \",fp9(-1),\" \",fp5(-99999),\" \",fp4(10000),\" \",fp6(-1000000));}", true,
+      "2.147483647 0.000000001 -0.000000001 -0.99999 1.0000 -1.000000");
+  run("main(){char c=-5;print(fp1(c),\" \",fp3(2*3));}", true, "-0.5 0.006");
+  run("main(){int d=1;print(d ? fp2(150) : fp2(-1));}", true, "1.50");
+  // fpN() only in print()
+  run("main(){fp3(1);}", false, "Type mismatch");
+  run("main(){int a;a=fp3(1);}", false, "Type mismatch");
+  run("int a=fp1(1);main(){}", false, "Type mismatch");
+  run("main(){print(abs(fp3(1)));}", false, "Type mismatch");
+  run("main(){print(fp3(1)+1);}", false, "Type mismatch");
+  run("main(){print(1 ? fp3(1) : fp2(1));}", false, "Type mismatch");
+  run("main(){print(1 ? fp3(1) : 1);}", false, "Type mismatch");
+  run("main(){print(1 ? fp3(1) : \"x\");}", false, "Type mismatch");
+  run("main(){print(fp3(1,2));}", false, "Parameter error");
+  run("main(){print(fp0(1));}", false, "Function undefined");
+  run("main(){printfp(1,1000);}", false, "Function undefined"); // Removed
   // Host stops the output: execution stops at once with its own error
   out.limit = 4;
   run("main(){print(\"abc\");print(\"de\");print(\"f\");}", false, "Output aborted");
   assert(out.text == "abc" && out.calls == 2);
   out.limit = 4096;
+  // Long string literals go out in pieces of at most 100 characters
+  {
+    std::string s(250, 'x');
+    s[99] = 'a'; s[100] = 'b';
+    run("main(){print(\"" + s + "\");}", true, s);
+    assert(out.calls == 3);
+    run("main(){puts(\"" + s + "\");}", true, s + "\n");
+  }
   // No callback: output is discarded, the script still runs
   interpreter.SetOutput(nullptr, nullptr);
   run("main(){print(1/1);}", true, "");
@@ -1008,18 +1150,799 @@ void interpreter_tests() {
   // Errors: line starts from 1, any newline style, the line is shown up to the error
   for(const char* nl : {"\n", "\r\n", "\r"}) {
     std::string n = nl;
-    run("main()" + n + "{" + n + "  print(1/0);" + n + "}" + n, false, "Division by zero");
-    assert(interpreter.GetErrorLine() == 3 && line() == "print(1/0);");
-    load("main()" + n + "{" + n + "  print(1)" + n);
-    assert(!interpreter.Prescan() && error() == "Unbalanced braces" && interpreter.GetErrorLine() == 4 && line() == "");
+    err("main()" + n + "{" + n + "  print(1/0);" + n + "}" + n, "Division by zero", 3, "print(1/0");
+    err("main()" + n + "{" + n + "  print(1)" + n, "Unbalanced braces", 4, "");
+    err("// c" + n + "main()" + n + "{" + n + "  int a = 1;" + n + "  a = a +" + n + "  ;" + n + "}" + n, "Syntax error", 6, ";");
   }
-  run("main(){print(1/0);}", false, "Division by zero");
-  assert(interpreter.GetErrorLine() == 1 && line() == "main(){print(1/0);");
+  err("main(){print(1/0);}", "Division by zero", 1, "main(){print(1/0");
   // No main(): error has no position
   run("int x = 5;", false, "main() not found");
   assert(interpreter.GetErrorLinePtr() == nullptr);
   std::cout << "Interpreter output callback and error reporting tests passed\n";
+
+  // Operators: C precedence, associativity, short circuit
+  run("main(){print(2+3*4,\" \",(2+3)*4,\" \",10-3-2,\" \",100/10/5,\" \",7%4*2,\" \",-2*3,\" \",!0+1,\" \",- -3,\" \",+4);}", true, "14 20 5 2 6 -6 2 3 4");
+  run("main(){print(0&&0||1, 1||0&&0, 0||1&&0, 3>2>1, 1<2<3, 2==2==1, 1!=2, 3>=3, 3<=2);}", true, "110011110");
+  run("int c=0;int f(){c++;return 1;}main(){print(0&&f(),c,1||f(),c,1&&f(),c,0||f(),c);}", true, "00101112");
+  run("main(){print(5&&7, 0||-3, !5, !!5);}", true, "1101");
+  run("main(){int a,b;a=b=5;print(a,b);a+=b-=2;print(a,b);}", true, "5583");
+  run("main(){print(1?2:0?3:4, 0?1:0?2:3, 0?1:2+3);}", true, "235");
+  run("main(){int a=7;a*=2;a/=3;a%=3;print(a);a-=5;print(a);}", true, "1-4");
+  run("main(){int a=5;print(a++,a,a--,a,++a,--a);}", true, "566565");
+  run("int g=1;main(){g++;++g;print(g--,g);}", true, "32");
+  run("main(){print((1,2),\" \");int a=(3,4);print(a);}", true, "2 4");
+  run("main(){int a,b;a=(b=3,b+1);print(a,b);}", true, "43");
+  run("main(){print(7/-2,\" \",7%-2,\" \",-7/2,\" \",-7%2);}", true, "-3 1 -3 -1");
+  // int overflow wraps, INT_MIN / -1 and % -1 are defined
+  run("main(){int m=2147483647;print(m+1,\" \",m*2,\" \",-m-2);}", true, "-2147483648 -2 2147483647");
+  run("main(){int m=-2147483647-1;print(m/-1,\" \",m%-1,\" \",-m,\" \",abs(m),\" \",m*-1,\" \",m-1);}", true, "-2147483648 0 -2147483648 -2147483648 -2147483648 2147483647");
+  // Math built-ins
+  run("main(){print(sqrt(0),\" \",sqrt(15),\" \",sqrt(16),\" \",sqrt(-4),\" \",sqrt(2147483647));}", true, "0 3 4 0 46340");
+  // muldiv(): 64 bit product, rounded to nearest, halves away from zero
+  run("main(){print(muldiv(100000,100000,1000),\" \",muldiv(7,1,2),\" \",muldiv(-7,1,2),\" \",muldiv(7,1,-2),\" \",muldiv(5,1,3),\" \",muldiv(2147483647,2147483647,2147483647));}", true, "10000000 4 -4 -4 2 2147483647");
+  run("main(){print(muldiv(-2147483647-1,-1,1));}", false, "Result out of range");
+  run("main(){print(muldiv(1,2,0));}", false, "Division by zero");
+  // hypot(): no overflow of the squares, rounded
+  run("main(){print(hypot(3,4),\" \",hypot(-3,-4),\" \",hypot(0,0),\" \",hypot(1,1),\" \",hypot(100000,100000),\" \",hypot(2147483647,0));}", true, "5 5 0 1 141421 2147483647");
+  run("main(){print(hypot(2000000000,2000000000));}", false, "Result out of range");
+  // sinr(), cosr(): r * sin/cos of millidegrees, any angle
+  run("main(){print(sinr(1000,30000),\" \",cosr(1000,60000),\" \",sinr(1000,90000),\" \",cosr(1000,90000),\" \",cosr(1000,180000),\" \",sinr(1000,-90000),\" \",sinr(1000,450000),\" \",cosr(-1000,0));}", true, "500 500 1000 0 -1000 -1000 1000 -1000");
+  run("main(){print(sinr(2147483647,90000),\" \",cosr(2147483647,0),\" \",sinr(1000000,45000),\" \",sinr(1000,-2147483647-1),\" \",cosr(-2147483647-1,90000));}", true, "2147483647 2147483647 707107 -994 0");
+  run("main(){print(cosr(-2147483647-1,180000));}", false, "Result out of range");
+  // atan2(y, x): millidegrees, -179999...180000
+  run("main(){print(atan2(0,1),\" \",atan2(1,1),\" \",atan2(1,0),\" \",atan2(0,-1),\" \",atan2(-1,-1),\" \",atan2(-1,0),\" \",atan2(0,0),\" \",atan2(577350,1000000));}", true, "0 45000 90000 180000 -135000 -90000 0 30000");
+  run("main(){print(atan2(-2147483647-1,-2147483647-1),\" \",atan2(2147483647,-2147483647-1),\" \",atan2(-1,-2147483647));}", true, "-135000 135000 180000");
+  // min(), max(), clamp()
+  run("main(){print(min(3,-5),\" \",max(3,-5),\" \",clamp(7,0,5),\" \",clamp(-7,0,5),\" \",clamp(3,0,5),\" \",clamp(9,4,4));}", true, "-5 3 5 0 3 4");
+  // Limits the wrong way round stop the script, with the line
+  err("main()\n{\n  int lo = 5;\n  print(clamp(3, lo, 0));\n}\n", "Clamp limits reversed", 4, "print(clamp(3, lo, 0)");
+  run("main(){print(min(1));}", false, "Parameter error");
+  run("main(){int a=1;a/=0;}", false, "Division by zero");
+  run("main(){int a=1;a%=0;}", false, "Division by zero");
+  run("main(){print(5%0);}", false, "Division by zero");
+  // Expression types: only char variables, constants, calls and assignments are char
+  run("main(){char c=65;print(c,c+0,'B','B'+0,(c),c=67,-c,+c,c++,c);}", true, "A65B66AC-6767CD");
+  run("char f(){return 68;}main(){print(f(),f()+0);}", true, "D68");
+  run("main(){char c=65;print(1?c:'x',1?c:0,0?c:'x');}", true, "A65x");
+  run("char g=66;main(){print(g,g+0);g='Z';print(g);}", true, "B66Z");
+  // char is signed 8 bit everywhere
+  run("main(){char c=200;print(c+0);c=127;c++;print(\" \",c+0);c=255;c++;print(\" \",c+0);c=-129;print(\" \",c+0);}", true, "-56 -128 0 127");
+  run("int f(char c){return c;}main(){print(f(300),\" \",f(-1),\" \",f(128));}", true, "44 -1 -128");
+  run("char f(){return 300;}main(){print(f()+0);}", true, "44");
+  run("char g=1000;main(){print(g+0);}", true, "-24");
+  // Escapes
+  run("main(){print(\"a\\tb\\\\c\\\"d\\'e\\rf\\n\");}", true, "a\tb\\c\"d'e\rf\n");
+  run("main(){print('\\n'+0,'\\t'+0,'\\''+0,'\\\\'+0,'\"'+0,'a'+0);}", true, "10939923497");
+  run("main(){print(\"\\q\");}", false, "Unknown escape");
+  run("main(){print('\\0');}", false, "Unknown escape");
+  run("main(){print(\"abc);}", false, "Closing quote expected");
+  run("main(){print(\"ab\nc\");}", false, "Closing quote expected");
+  run("main(){print('ab');}", false, "Closing quote expected");
+  run("main(){print('');}", false, "Syntax error");
+  run("main(){print('a);}", false, "Closing quote expected");
+  // Number literals: decimal and hexadecimal, a leading zero is still decimal
+  run("main(){print(0x10,\" \",0XfF,\" \",010,\" \",0x7FFFFFFF,\" \",2147483647,\" \",0);}", true, "16 255 10 2147483647 2147483647 0");
+  run("main(){print(2147483648);}", false, "Number too big");
+  run("main(){print(0x80000000);}", false, "Number too big");
+  run("main(){print(99999999999);}", false, "Number too big");
+  run("main(){print(0x);}", false, "Syntax error");
+  run("main(){print(12ab);}", false, "Syntax error");
+  // Identifiers: underscore, case sensitive, any length
+  run("int _a1=1,A=2,a=3;int a_very_long_name_that_goes_on_and_on_and_on_for_more_than_eighty_characters_in_total_x=4;"
+      "main(){print(_a1,A,a,a_very_long_name_that_goes_on_and_on_and_on_for_more_than_eighty_characters_in_total_x);}", true, "1234");
+  // Bit operators are a clear error
+  for(const char* op : {"&", "|", "^", "<<", ">>"}) run(std::string("main(){print(1") + op + "2);}", false, "Bit operators not supported");
+  run("main(){print(~1);}", false, "Bit operators not supported");
+  run("main(){int a=1;a&=1;}", false, "Bit operators not supported");
+  run("main(){print(1);}#", false, "Directive not on its own line");
+  run("main(){print(1);}\n#", false, "Unknown directive");
+  run("main(){print(1);}\n@", false, "Syntax error");
+  // Comments
+  run("/* a\n b */main(){// x\nprint(1/**/+/* */2);}// end", true, "3");
+  run("main(){print(1);}/* open", false, "Comment not closed");
+  // Arguments are evaluated before print() prints, like printf()
+  run("int f(){print(\"B\");return 1;}main(){print(\"A\",f());}", true, "BA1");
+  run("int f(int a){putch(a);return a;}main(){println(f(65),f(66));}", true, "AB6566\n");
+  std::cout << "Interpreter operator and literal tests passed\n";
+
+  // Functions: forward calls, recursion, return values
+  run("#recursion_depth 5\nmain(){print(f(5));}int f(int n){return n<2?1:n*f(n-1);}", true, "120");
+  run("#recursion_depth 15\nint fib(int n){if(n<2)return n;return fib(n-1)+fib(n-2);}main(){print(fib(15));}", true, "610");
+  run("int f(){}int g(){return;}main(){print(f(),g());}", true, "00");
+  run("void f(){print(1);return;print(2);}main(){f();print(3);return;print(4);}", true, "13");
+  run("int f(int a,int b,int c){return a*100+b*10+c;}main(){print(f(1,2,3));}", true, "123");
+  run("int f(void){return 3;}main(){print(f());}", true, "3");
+  run("int a=5;int f(int a){a++;return a;}main(){print(f(1),a);{int a=7;print(a);}print(a);}", true, "2575");
+  run("main(){int x=1;{int x=2;{int x=3;print(x);}print(x);}print(x);}", true, "321");
+  run("main(){for(int i=0;i<2;i++){int a;print(a);a=5;}}", true, "00"); // A local is zeroed by its declaration
+  run("main(){for(int i=0;i<2;i++)print(i);for(int i=5;i<6;i++)print(i);}", true, "015");
+  run("int i=9;main(){for(int i=0;i<1;i++);print(i);}", true, "9");
+  // Host functions
+  run("main(){print(twice(21),\" \",sum3(1,2,3),\" \",twice(twice(2)));}", true, "42 6 8");
+  run("main(){twice();}", false, "Parameter error");
+  run("main(){sum3(1,2);}", false, "Parameter error");
+  run("main(){fail();}", false, "Function failed");
+  run("int twice(int x){return x;}main(){}", false, "Duplicate function name");
+  run("int print(){return 1;}main(){}", false, "Duplicate function name");
+  // Host functions of every kind and result type
+  interpreter.SetHostFunctions(HOST_KINDS, sizeof(HOST_KINDS) / sizeof(HOST_KINDS[0]), &interpreter);
+  host_log.clear();
+  run("main(){char c='x';int n=log(1,c,\"a\\tb\",fp2(-5),c+1);print(n);}", true, "5");
+  assert(host_log == "i:1 c:120 s:a\tb f2:-5 i:121 ");
+  run("main(){print(log(),maxof(),maxof(3),maxof(4,9,-2));}", true, "0039");
+  host_log.clear();
+  run("main(){int d=1;print(len(\"abcdef\"),len(d?\"xy\":\"z\"));}", true, "62");
+  assert(host_log == "len:abc len:xy ");
+  run("main(){print(next('a'),next(255)+0);}", true, "b0");
+  host_log.clear();
+  run("main(){note(5);}", true, "");
+  assert(host_log == "void:5 ");
+  run("main(){print(mm(2));}", true, "2.250");
+  run("main(){int a=note(1);}", false, "Void value used");
+  run("main(){int a=mm(1);}", false, "Type mismatch");
+  run("main(){len(1);}", false, "Parameter error");
+  run("main(){log(note(1));}", false, "Void value used");
+  run("main(){bad(1);}", false, "Parameter error");
+  run("main(){next();}", false, "Parameter error");
+  {
+    // GetString(): only for strings, cut to the buffer
+    char text[8];
+    load("main(){print(\"str\");}");
+    assert(interpreter.GetString(13, text, sizeof(text)) == 3 && std::string(text) == "str"); // offset of the quote
+    assert(interpreter.GetString(0, text, sizeof(text)) == -1 && interpreter.GetString(-1, text, sizeof(text)) == -1);
+    assert(interpreter.GetString(100000, text, sizeof(text)) == -1 && interpreter.GetString(13, text, 0) == -1);
+    assert(interpreter.GetString(13, text, 1) == 3 && text[0] == '\0'); // whole length, nothing fits
+    assert(interpreter.GetString(13, text, 3) == 3 && std::string(text) == "st");
+  }
+  interpreter.SetHostFunctions(HOST_TEST, 3, (void*)&HostSum);
+  std::cout << "Interpreter function tests passed\n";
+
+  // Compile errors are found before anything runs
+  err("main(){x=1;}", "Not a variable", 1, "main(){x=");
+  err("main()\n{\n  f();\n}", "Function undefined", 3, "f(");
+  err("int f(int a){return a;}\nmain(){print(f());}", "Parameter error", 2, "main(){print(f())");
+  err("int f(int a){return a;}\nmain(){print(f(1,2));}", "Parameter error", 2, "main(){print(f(1,2))");
+  err("void f(){}\nmain(){print(f());}", "Void value used", 2, "main(){print(f())");
+  err("void f(){}\nmain(){int a=f();}", "Void value used", 2, "main(){int a=f();");
+  err("void f(){}\nmain(){int a=f()+1;}", "Void value used", 2, "main(){int a=f()+");
+  err("main(){print(print(1));}", "Void value used", 1, "main(){print(print(1))");
+  run("main(){print((print(\"a\"), 1), 2);}", true, "a12"); // A void value is fine as the left operand of a comma
+  run("int f(){print(\"b\");return 3;}main(){println(\"a\", f(), fp1(f()));}", true, "bba30.3\n"); // Calls inside the arguments print first
+  err("void f(){}\nmain(){putch(f());}", "Void value used", 2, "main(){putch(f())");
+  {
+    // Any number of arguments up to 255
+    std::string args = "1";
+    for(int i = 1; i < 255; i++) args += ",1";
+    run("main(){print(" + args + ");}", true, std::string(255, '1'));
+    run("main(){print(" + args + ",1);}", false, "Too many arguments");
+  }
+  err("main(){\nbreak;}", "Break outside loop", 2, "break");
+  err("main(){\ncontinue;}", "Continue outside loop", 2, "continue");
+  err("main(){switch(1){case 1:continue;}}", "Continue outside loop", 1, "main(){switch(1){case 1:continue");
+  err("void f(){return 1;}main(){}", "Void function returns value", 1, "void f(){return 1");
+  run("main(){print(1);return 0;print(2);}", true, "1"); // main() may return a value: it is ignored
+  err("main(){switch(1){case 1:case 2:case 1:break;}}", "Duplicate case", 1, "main(){switch(1){case 1:case 2:case 1:");
+  err("main(){switch(1){default:default:break;}}", "Duplicate case", 1, "main(){switch(1){default:default:");
+  err("main(){case 1:;}", "Case outside switch", 1, "main(){case");
+  err("main(){int a;\nint a;}", "Duplicate variable name", 2, "int a");
+  err("main(){int a;{int a;}int b,b;}", "Duplicate variable name", 1, "main(){int a;{int a;}int b,b");
+  err("int f(int a,int a){return 1;}main(){}", "Duplicate variable name", 1, "int f(int a,int a");
+  err("int a;int a;main(){}", "Duplicate variable name", 1, "int a;int a;");
+  err("int f(){return 1;}int f;main(){}", "Duplicate variable name", 1, "int f(){return 1;}int f;");
+  err("int f(){}\nint f(){}main(){}", "Duplicate function name", 2, "int f(");
+  err("main(){}\nmain(){}", "Duplicate function name", 2, "main(");
+  err("foo bar;main(){}", "Type specifier expected", 1, "foo bar");
+  err("int f(a){}main(){}", "Type specifier expected", 1, "int f(a");
+  err("void a;main(){}", "Type specifier expected", 1, "void a;");
+  err("main(){print(1?2);}", "Colon expected", 1, "main(){print(1?2)");
+  err("main(){do{}(1);}", "While expected", 1, "main(){do{}(");
+  err("main(){print(1)}", "Semicolon expected", 1, "main(){print(1)}");
+  err("int a=1 main(){}", "Semicolon expected", 1, "int a=1 main");
+  err("main(){print((1);}", "Parentheses expected", 1, "main(){print((1);");
+  err("main(){if 1;}", "Parentheses expected", 1, "main(){if 1");
+  err("main(){1=2;}", "Not a variable", 1, "main(){1=");
+  err("main(){int a;a+1=2;}", "Not a variable", 1, "main(){int a;a+1=");
+  err("main(){int a;++5;}", "Not a variable", 1, "main(){int a;++5");
+  err("main(){int a=\"x\";}", "Type mismatch", 1, "main(){int a=\"x\";");
+  err("main(){\"abc\";}", "Type mismatch", 1, "main(){\"abc\";");
+  err("main(){puts(1);}", "Parameter error", 1, "main(){puts(1)");
+  err("main(){puts(\"a\",\"b\");}", "Parameter error", 1, "main(){puts(\"a\",\"b\");");
+  run("main(){int d=0;puts(d ? \"G3\" : \"G2\");}", true, "G2\n");
+  err("main(int a){}", "Parameter error", 1, "main(int a)");
+  err("main(){print(1,);}", "Syntax error", 1, "main(){print(1,)");
+  err("main(){int;}", "Syntax error", 1, "main(){int;");
+  err("main(){print(1);", "Unbalanced braces", 1, "main(){print(1);");
+  err("main(){print(1);}}", "Type specifier expected", 1, "main(){print(1);}}");
+  err("main(){a.b=1;}", "Syntax error", 1, "main(){a.");
+  err("main(){print(x);}\nint x;", "Not a variable", 1, "main(){print(x)"); // Globals are declared before use
+  err("int g=h;int h;main(){}", "Not a variable", 1, "int g=h;");
+  std::cout << "Interpreter compile error tests passed\n";
+
+  // Runtime errors report their line
+  err("int f(int n)\n{\n  return f(n + 1);\n}\nmain()\n{\n  f(0);\n}\n", "Script stack overflow", 3, "return f(n + 1)");
+  err("int f()\n{\n  while(1)\n  {\n  }\n  return 1;\n}\nint g = f();\nmain()\n{\n}\n", "Script execution limit exceeded", 5, "}");
+  err("main()\n{\n  fail();\n}\n", "Function failed", 3, "fail()");
+  err("int a = 1 / 0;\nmain()\n{\n}\n", "Division by zero", 1, "int a = 1 / 0");
+  out.limit = 3;
+  err("main()\n{\n  print(\"ab\");\n  println(1, 2, 3);\n}\n", "Output aborted", 4, "println(1, 2, 3)");
+  out.limit = 4096;
+  // Stack: the buffer is exactly the required size and the stack is at its end,
+  // so AddressSanitizer catches any push past it
+  {
+    // #recursion_depth N: N levels always fit, much deeper is stopped
+    run("#recursion_depth 16\nint f(int n){if(n>1)return f(n-1)+1;return 1;}main(){print(f(16));}", true, "16");
+    run("#recursion_depth 16\nint f(int n){if(n>1)return f(n-1)+1;return 1;}main(){print(f(320));}", false, "Script stack overflow");
+    run("#recursion_depth 1000\nint f(int n){if(n>1)return f(n-1)+1;return 1;}main(){print(f(1000));}", true, "1000");
+    // Without it there is no reserve: deep recursion stops
+    run("int f(int n){if(n>1)return f(n-1)+1;return 1;}main(){print(f(100));}", false, "Script stack overflow");
+    run("int f(){return f()+1;}main(){f();}", false, "Script stack overflow");
+    // main() may call itself, like in C
+    run("#recursion_depth 5\nint n=0;main(){n++;if(n<5)main();print(n);}", true, "55555");
+    run("main(){main();}", false, "Script stack overflow");
+    // Recursion in a global initializer
+    run("int f(int n){return f(n+1);}int g=f(0);main(){}", false, "Script stack overflow");
+    // Mutual recursion, with print() arguments and locals on the stack
+    run("#recursion_depth 50\nint f(int n){int a=n,b=n,c=n;print(a,b,c,g(a+b+c));return 0;}int g(int n){int x=n;return f(x)+x;}main(){f(1);}", false, "Script stack overflow");
+    // A non-recursive chain of many functions, every frame with locals,
+    // temporaries and print() arguments: the sum of the frames fits
+    std::string chain = "int f0(int a){int x=a*2,y=x+1;print(x,y,a);return (x+(y*(a+(x-(y/(a*a+1))))));}";
+    int n = 48;
+    for(int i = 1; i < n; i++) chain += "int f" + std::to_string(i) + "(int a){int b=a+1,c=b*2;return (b+(c*(1+f" + std::to_string(i - 1) + "(a+(b-c)))));}";
+    if(!load(chain + "main(){print(f" + std::to_string(n - 1) + "(1));}") || !interpreter.Execute()) fail(chain, out.text);
+    // The reserve is the depth times the largest frame
+    assert(load("int f(int n){return n?f(n-1):0;}main(){print(f(1));}"));
+    int plain = size;
+    assert(load("#recursion_depth 0\nint f(int n){return n?f(n-1):0;}main(){print(f(1));}") && size == plain);
+    assert(load("#recursion_depth 10\nint f(int n){return n?f(n-1):0;}main(){print(f(1));}"));
+    assert(plain < 120 && size >= plain + 10 * 3 * 4);
+  }
+  // Directives
+  {
+    // Anywhere at the top level, with blanks and comments around
+    run("int a=1;\n  #recursion_depth 3 // reserve\nint f(int n){return n?f(n-1)+1:0;}\n\t#private\nint b=2;main(){print(f(3),a,b);}", true, "312");
+    run("#private\n#recursion_depth 0\nmain(){print(1);}", true, "1");
+    run("main(){print(1);}\n#private", true, "1");
+    run("#recursion_depth 0x10\nint f(int n){return n?f(n-1)+1:0;}main(){print(f(16));}", true, "16");
+    // Errors with their lines
+    // Repeated: the first #private and the largest depth count
+    assert(load("int a;\n#private\nint b;\n#private\nint c;\nmain(){}") && interpreter.GetGlobalVariablesCnt() == 1);
+    run("#recursion_depth 20\n#recursion_depth 2\nint f(int n){return n?f(n-1)+1:0;}main(){print(f(20));}", true, "20");
+    err("#define X 1\nmain(){}", "Unknown directive", 1, "#define");
+    err("#Private\nmain(){}", "Unknown directive", 1, "#Private");
+    err("# 5\nmain(){}", "Unknown directive", 1, "# 5");
+    err("#recursion_depth\nmain(){}", "Bad recursion depth(0...1000)", 1, "#recursion_depth");
+    err("#recursion_depth 1001\nmain(){}", "Bad recursion depth(0...1000)", 1, "#recursion_depth");
+    err("#recursion_depth -1\nmain(){}", "Bad recursion depth(0...1000)", 1, "#recursion_depth");
+    err("#recursion_depth 99999999999\nmain(){}", "Number too big", 1, "#recursion_depth 99999999999");
+    err("#private int a;\nmain(){}", "Directive not on its own line", 1, "#private");
+    err("#recursion_depth 2 3\nmain(){}", "Directive not on its own line", 1, "#recursion_depth 2");
+    err("int a; #private\nmain(){}", "Directive not on its own line", 1, "int a; #");
+    err("main()\n{\n#private\n}", "Directive inside a function", 3, "#");
+    err("main()\n{\n  print(1 # 2);\n}", "Directive not on its own line", 3, "print(1 #");
+    // #private: globals below it are hidden from the host but work as usual
+    assert(load("int a = 1; // A\nchar b = 'B';\n#private\nint c = a + b;\nint d;\nmain(){d++;print(a, b, c, d);}"));
+    assert(interpreter.GetGlobalVariablesCnt() == 2);
+    char name[8];
+    int v = 0;
+    const char* comment = nullptr;
+    assert(interpreter.GetGlobalVariableName(1, name, sizeof(name)) && std::string(name) == "b");
+    assert(!interpreter.GetGlobalVariableName(2, name, sizeof(name)));
+    assert(!interpreter.GetGlobalVariableValue(2, v) && !interpreter.SetGlobalVariableValue(2, 5));
+    assert(!interpreter.ResetGlobalVariableValue(2) && !interpreter.GetGlobalVariableCommentPtr(2, comment));
+    assert(interpreter.GetGlobalVariableCommentPtr(0, comment));
+    // Private globals are initialized again before every run, with the
+    // parameters as they are now; public ones keep their values
+    assert(interpreter.SetGlobalVariableValue(0, 10) && interpreter.Execute() && out.text == "10B761");
+    out.text.clear();
+    assert(interpreter.Execute() && out.text == "10B761");
+    // Their initializers are part of the run: output, errors with their line
+    assert(load("int n = 2;\n#private\nint p = f(n);\nint f(int k)\n{\n  print(\"[\", k, \"]\");\n  return 10 / k;\n}\nmain(){print(p);}"));
+    assert(out.text == "[2]");
+    out.text.clear();
+    assert(interpreter.Execute() && out.text == "[2]5");
+    out.text.clear();
+    assert(interpreter.SetGlobalVariableValue(0, 0) && !interpreter.Execute());
+    assert(error() == "Division by zero" && interpreter.GetErrorLine() == 7 && out.text == "[0]");
+    // In slices too
+    assert(interpreter.SetGlobalVariableValue(0, 5));
+    out.text.clear();
+    bool ok = interpreter.Execute(1u);
+    while(ok && interpreter.IsRunning()) ok = interpreter.Continue(1u);
+    assert(ok && out.text == "[5]2");
+    // All public without it, none with it first
+    assert(load("int a;int b;main(){}") && interpreter.GetGlobalVariablesCnt() == 2);
+    assert(load("#private\nint a;int b;main(){}") && interpreter.GetGlobalVariablesCnt() == 0);
+    assert(!interpreter.GetGlobalVariableValue(0, v));
+    release();
+  }
+  std::cout << "Interpreter directive tests passed\n";
+  // Math built-ins against long double over the whole int range: every result
+  // is the exact one rounded, within a hair of 0.5(the inputs of a tie are
+  // rounded too); out of range only when the exact result is
+  {
+    assert(load("int f, r, a, b, c;\nmain(){if(f==0)r=sinr(a,b);if(f==1)r=cosr(a,b);if(f==2)r=atan2(a,b);if(f==3)r=hypot(a,b);if(f==4)r=muldiv(a,b,c);}"));
+    std::mt19937_64 g(7);
+    auto any = [&]() { int bits = 2 + (int)(g() % 31); return (int)((int64_t)(g() >> (64 - bits)) - ((int64_t)1 << (bits - 1))); };
+    const long double PI = 3.141592653589793238462643383279502884L;
+    long double worst[5] = {0, 0, 0, 0, 0};
+    for(int i = 0; i < 50000; i++) {
+      int f = i % 5, a = any(), b = any(), c = any();
+      if((f == 4) && (c == 0)) c = 1;
+      assert(interpreter.SetGlobalVariableValue(0, f) && interpreter.SetGlobalVariableValue(2, a));
+      assert(interpreter.SetGlobalVariableValue(3, b) && interpreter.SetGlobalVariableValue(4, c));
+      bool ok = interpreter.Execute();
+      int r = 0;
+      assert(interpreter.GetGlobalVariableValue(1, r));
+      long double exact = 0;
+      if(f == 0) exact = a * sinl(b / 1000.0L * PI / 180.0L);
+      if(f == 1) exact = a * cosl(b / 1000.0L * PI / 180.0L);
+      if((f == 2) && ((a != 0) || (b != 0))) exact = atan2l(a, b) * 180000.0L / PI;
+      if(f == 3) exact = sqrtl((long double)a * a + (long double)b * b);
+      if(f == 4) exact = (long double)a * b / c;
+      bool fits = (roundl(exact) >= INT32_MIN) && (roundl(exact) <= INT32_MAX);
+      assert(ok == fits || (fabsl(exact) > 2147483647.0L));
+      if(!ok) continue;
+      long double e = fabsl(r - exact);
+      if((f == 2) && (e > 180000)) e = fabsl(e - 360000); // -180 degrees is 180
+      if(e > worst[f]) worst[f] = e;
+    }
+    for(long double e : worst) assert(e < 0.502L);
+    release();
+  }
+  std::cout << "Interpreter math tests passed\n";
+  // Compile nesting is limited: the compiler recurses over it
+  {
+    std::string deep(LITTLEC_NEST_DEPTH_MAX, '(');
+    run("main(){print(" + deep + "1" + std::string(LITTLEC_NEST_DEPTH_MAX, ')') + ");}", false, "Nesting is too deep");
+    std::string ok(LITTLEC_NEST_DEPTH_MAX / 2 - 3, '(');
+    run("main(){print(" + ok + "1" + std::string(ok.size(), ')') + ");}", true, "1");
+    std::string blocks;
+    for(int i = 0; i < LITTLEC_NEST_DEPTH_MAX + 2; i++) blocks += "{"; // The body and one statement too many
+    run("main()" + blocks + std::string(LITTLEC_NEST_DEPTH_MAX + 2, '}'), false, "Nesting is too deep");
+    run("main()" + blocks.substr(1) + std::string(LITTLEC_NEST_DEPTH_MAX + 1, '}'), true, "");
+    std::string minus;
+    for(int i = 0; i < LITTLEC_NEST_DEPTH_MAX + 1; i++) minus += "- ";
+    run("main(){print(" + minus + "1);}", false, "Nesting is too deep");
+  }
+  std::cout << "Interpreter runtime error and limit tests passed\n";
+
+  // Buffer: CalculateRequiredSize() is exactly what Compile() uses
+  {
+    std::string source = "int a=1,b=2;char c='x';int f(int n){return n*a;}main(){int i;for(i=0;i<3;i++)print(f(i),c,\" \");}";
+    program.assign(source.begin(), source.end()); program.push_back(0);
+    interpreter.SetPgmBuffer(program.data(), program.size());
+    // Compile() without CalculateRequiredSize() counts by itself: a fixed
+    // buffer that is big enough works, one too small is refused
+    std::vector<uint32_t> first(64);
+    assert(interpreter.Compile(first.data(), 256));
+    out.text.clear();
+    assert(interpreter.Execute() && out.text == "0x 1x 2x ");
+    interpreter.SetPgmBuffer(program.data(), program.size());
+    assert(!interpreter.Compile(first.data(), 16) && error() == "Buffer too small");
+    // Errors of both passes are found the same way, with their position
+    for(std::string bad : {"main(){x}", "main(){x;}"}) {
+      std::vector<char> text(bad.begin(), bad.end());
+      text.push_back(0);
+      interpreter.SetPgmBuffer(text.data(), text.size());
+      assert(!interpreter.Compile(first.data(), 256) && interpreter.GetErrorLine() == 1);
+      assert(error() == ((bad == "main(){x}") ? "Semicolon expected" : "Not a variable"));
+    }
+    interpreter.SetPgmBuffer(program.data(), program.size());
+    int need = interpreter.CalculateRequiredSize();
+    assert(need > 0 && need <= 256);
+    std::vector<uint32_t> big(need / 4 + 2);
+    assert(!interpreter.Compile(big.data(), need - 1) && error() == "Buffer too small" && interpreter.GetErrorLinePtr() == nullptr);
+    assert(!interpreter.Compile((char*)big.data() + 1, need) && error() == "Buffer not aligned");
+    assert(!interpreter.Compile(nullptr, need) && error() == "Buffer too small");
+    assert(!interpreter.Execute() && error() == "Program not compiled");
+    // Twice the same size, and the bytes past it untouched
+    memset(big.data(), 0xA5, big.size() * 4);
+    assert(interpreter.CalculateRequiredSize() == need);
+    assert(interpreter.Compile(big.data(), need));
+    for(size_t i = need; i < big.size() * 4; i++) assert(((uint8_t*)big.data())[i] == 0xA5);
+    out.text.clear();
+    assert(interpreter.Execute() && out.text == "0x 1x 2x ");
+    // A program changed between CalculateRequiredSize() and Compile() is an error, not a write past the buffer
+    program[source.find("main")] = 'x';
+    for(char& ch : program) if(ch == 'i') ch = 'j';
+    source = std::string(program.data());
+    source.replace(source.find("n*a"), 3, "n*a+n*a+n*a");
+    program.assign(source.begin(), source.end()); program.push_back(0);
+    assert(!interpreter.Compile(big.data(), need));
+    for(size_t i = need; i < big.size() * 4; i++) assert(((uint8_t*)big.data())[i] == 0xA5);
+  }
+  // Text changed between CalculateRequiredSize() and Compile(): an error, nothing written past the buffer
+  {
+    std::string s = "main(){print(1);}  ";
+    std::vector<char> text(s.begin(), s.end());
+    text.push_back(0);
+    interpreter.SetPgmBuffer(text.data(), (int)text.size());
+    int need = interpreter.CalculateRequiredSize();
+    assert(need > 0);
+    std::vector<uint32_t> big(need / 4 + 4, 0xA5A5A5A5u);
+    memcpy(text.data(), "main(){print(999);}", 19); // same length, a bigger constant needs a bigger instruction
+    assert(!interpreter.Compile(big.data(), need) && error() == "Program text changed" && interpreter.GetErrorLinePtr() == nullptr);
+    for(size_t i = need; i < big.size() * 4; i++) assert(((uint8_t*)big.data())[i] == 0xA5);
+  }
+  // Limits: each with its own message
+  {
+    // 256 globals, functions; 254 locals with the 2 slots of the frame header
+    std::string g, f, l;
+    for(int i = 0; i < 256; i++) g += "int g" + std::to_string(i) + ";\n";
+    run(g + "main(){}", true, "");
+    err(g + "int x;\nmain(){}", "Too many globals", 257, "int x;");
+    for(int i = 0; i < 255; i++) f += "int f" + std::to_string(i) + "(){return 0;}\n";
+    run(f + "main(){}", true, "");
+    err(f + "int x(){return 0;}\nmain(){}", "Too many functions", 257, "main("); // main() is the 257th
+    for(int i = 0; i < 254; i++) l += "int a" + std::to_string(i) + ";";
+    run("main(){" + l + "}", true, "");
+    err("main(){" + l + "\nint x;}", "Too many locals", 2, "int x");
+    // A parameter takes a slot too
+    run("int f(int p){" + l.substr(0, l.rfind("int a253;")) + "return p;}main(){print(f(7));}", true, "7");
+    run("int f(int p){" + l + "return p;}main(){}", false, "Too many locals");
+    // Program text and bytecode limits of 16 bit addresses
+    if(sizeof(LITTLEC_ADDR_TYPE) == 2) {
+      run("main(){}//" + std::string(70000, 'x'), false, "Program listing too big");
+      assert(interpreter.GetErrorLinePtr() == nullptr);
+      std::string args = "1";
+      for(int i = 1; i < 200; i++) args += ",1";
+      std::string body;
+      for(int i = 0; i < 90; i++) body += "print(" + args + ");\n";
+      // A print() of 200 arguments is 803 bytes of bytecode: the 82nd(line 83) doesn't fit
+      run("main(){\n" + body + "}", false, "Compiled program too big");
+      assert(interpreter.GetErrorLine() == 83);
+    }
+    // Host functions: 256 can be called, the 257th can't
+    std::vector<std::string> names;
+    std::vector<LittleC::HostFunctionDesc> table;
+    for(int i = 0; i < 257; i++) names.push_back("h" + std::to_string(i));
+    for(int i = 0; i < 257; i++) table.push_back({names[i].c_str(), HostTwice, 1});
+    interpreter.SetHostFunctions(table.data(), (int)table.size(), nullptr);
+    run("main(){print(h255(4));}", true, "8");
+    err("main(){\nprint(h256(4));}", "Too many host functions", 2, "print(h256(4))");
+    interpreter.SetHostFunctions(HOST_TEST, 3, (void*)&HostSum);
+  }
+  // Calls out of order fail with an error
+  {
+    LittleC fresh;
+    assert(!fresh.Execute() && fresh.GetErrorText() != nullptr);
+    assert(!fresh.Compile(nullptr, 0) && fresh.GetErrorText() != nullptr);
+    assert(fresh.CalculateRequiredSize() == 0 && std::string(fresh.GetErrorText()) == "main() not found");
+    assert(!fresh.ResetGlobalVariableValue(0) && fresh.GetGlobalVariablesCnt() == 0);
+    int v = 0;
+    const char* ptr = nullptr;
+    char name[8];
+    assert(!fresh.GetGlobalVariableValue(0, v) && !fresh.SetGlobalVariableValue(0, v));
+    assert(!fresh.GetGlobalVariableName(0, name, sizeof(name)) && !fresh.GetGlobalVariableCommentPtr(0, ptr));
+  }
+  // Errors are cleared by every call that can report one
+  {
+    auto broken = [&]() { assert(!load("main(){print(1/0);}") || !interpreter.Execute()); assert(interpreter.GetErrorText() != nullptr); };
+    broken();
+    program.assign({'m','a','i','n','(',')','{','}',0});
+    interpreter.SetPgmBuffer(program.data(), program.size());
+    assert(interpreter.GetErrorText() == nullptr && interpreter.GetErrorLinePtr() == nullptr && interpreter.GetErrorLine() == 0);
+    broken();
+    assert(load("main(){}") && interpreter.GetErrorText() == nullptr); // CalculateRequiredSize(), Compile()
+    broken();
+    assert(load("int a=1;main(){print(1);}"));
+    assert(!interpreter.Compile(buf, size - 1) && interpreter.GetErrorText() != nullptr);
+    assert(interpreter.Compile(buf, size) && interpreter.GetErrorText() == nullptr); // Compile()
+    assert(!interpreter.Compile(buf, size - 1));
+    assert(interpreter.CalculateRequiredSize() == size && interpreter.GetErrorText() == nullptr); // CalculateRequiredSize()
+    assert(interpreter.Compile(buf, size));
+    load("int z=0;int a=1/z;main(){print(1/z);}");
+    assert(error() == "Division by zero");
+    load("int z=1;int a=1/z;main(){print(1/z);}");
+    assert(interpreter.SetGlobalVariableValue(0, 0));
+    assert(!interpreter.Execute() && error() == "Division by zero");
+    assert(interpreter.SetGlobalVariableValue(0, 1));
+    assert(interpreter.ResetGlobalVariableValue(1) && interpreter.GetErrorText() == nullptr); // ResetGlobalVariableValue()
+    assert(interpreter.SetGlobalVariableValue(0, 0));
+    assert(!interpreter.Execute());
+    assert(interpreter.SetGlobalVariableValue(0, 1));
+    assert(interpreter.Execute() && interpreter.GetErrorText() == nullptr); // Execute()
+  }
+  // Globals: parameters in declaration order, initializers, reset, comments
+  {
+    std::string source =
+      "int a = 5;    //   Label A; 1000; mm\n"
+      "int b = f(a), c = g; // shared\n"
+      "char d = 'q';\n"
+      "int g;\n"
+      "int e = \"//\" ? 1 : 2; // after a string\n"
+      "int h = 7 /* // */ ; // after a comment\n"
+      "int f(int x) { return x * 2 + c; }\n"
+      "main() { a = 100; b = 0; print(a, b, d); }\n";
+    // A string isn't a condition: found by CalculateRequiredSize()
+    assert(!load(source) && error() == "Type mismatch" && interpreter.GetErrorLine() == 5);
+    source.replace(source.find("int e = \"//\" ? 1 : 2"), 20, "int e = 2           ");
+    // g is used before its declaration: found by Compile()
+    assert(!load(source) && error() == "Not a variable" && interpreter.GetErrorLine() == 2);
+    source.replace(source.find("c = g"), 5, "c = 3");
+    assert(load(source));
+    assert(interpreter.GetGlobalVariablesCnt() == 7);
+    const char* names[] = {"a", "b", "c", "d", "g", "e", "h"};
+    int values[] = {5, 10, 3, 'q', 0, 2, 7};
+    for(int i = 0; i < 7; i++) {
+      char name[16];
+      int v = -1;
+      assert(interpreter.GetGlobalVariableName(i, name, sizeof(name)) && std::string(name) == names[i]);
+      assert(interpreter.GetGlobalVariableValue(i, v) && v == values[i]);
+    }
+    char small[3];
+    assert(interpreter.GetGlobalVariableName(0, small, 1) && small[0] == '\0');
+    assert(!interpreter.GetGlobalVariableName(7, small, sizeof(small)) && !interpreter.GetGlobalVariableName(-1, small, sizeof(small)));
+    auto comment = [&](int i) {
+      const char* ptr = nullptr;
+      if(!interpreter.GetGlobalVariableCommentPtr(i, ptr)) return std::string("<none>");
+      const char* end = ptr;
+      while(*end != '\n' && *end != '\0') end++;
+      return std::string(ptr, end);
+    };
+    assert(comment(0) == "Label A; 1000; mm");
+    assert(comment(1) == "shared" && comment(2) == "shared");
+    assert(comment(3) == "<none>" && comment(4) == "<none>");
+    assert(comment(5) == "after a string" && comment(6) == "after a comment");
+    // main() changes globals: they keep the values, reset runs the initializer again
+    out.text.clear();
+    assert(interpreter.Execute() && out.text == "1000q");
+    int v = 0;
+    assert(interpreter.GetGlobalVariableValue(0, v) && v == 100);
+    assert(interpreter.ResetGlobalVariableValue(1)); // f(a) with a = 100
+    assert(interpreter.GetGlobalVariableValue(1, v) && v == 203);
+    assert(interpreter.ResetGlobalVariableValue(0) && interpreter.GetGlobalVariableValue(0, v) && v == 5);
+    assert(interpreter.SetGlobalVariableValue(3, 300) && interpreter.GetGlobalVariableValue(3, v) && v == 44); // char
+    assert(!interpreter.SetGlobalVariableValue(7, 1) && !interpreter.ResetGlobalVariableValue(7));
+    // Globals with an initializer calling a later function
+    run("int a = f(3);int f(int x){return x*x;}main(){print(a);}", true, "9");
+    run("int a = GetNothing();main(){}", false, "Function undefined");
+  }
+  // Text: up to size or a null character; blank or empty programs
+  {
+    std::string source = "main(){print(1);}";
+    program.assign(source.begin(), source.end());
+    program.push_back('X');
+    interpreter.SetPgmBuffer(program.data(), (int)source.size());
+    assert(interpreter.CalculateRequiredSize() > 0);
+    program.assign({'m','a','i','n','(',')','{','}',0,'x','x'});
+    interpreter.SetPgmBuffer(program.data(), program.size());
+    assert(interpreter.CalculateRequiredSize() > 0);
+    run("", false, "main() not found");
+    run("  \n\t ", false, "main() not found");
+    interpreter.SetPgmBuffer(nullptr, 0);
+    assert(interpreter.CalculateRequiredSize() == 0);
+  }
+  release();
+  if(failures != 0) std::abort();
+  // Slices
+  {
+    const std::string source = "int n=3;int f(int a,int b){int s=0;for(int i=0;i<a;i++)s+=b;return s;}main(){for(int k=0;k<300;k++)print(f(k,n),\" \");}";
+    assert(load(source) && interpreter.Execute(0u) && !interpreter.IsRunning());
+    const std::string whole = out.text;
+    // Nothing paused
+    assert(!interpreter.Continue() && error() == "Program not running");
+    // A clock: every read is one tick later, and it wraps around
+    static uint32_t ticks;
+    struct Clock { static uint32_t Get() { ticks++; return ticks; } };
+    interpreter.SetClock(Clock::Get);
+    for(uint32_t slice : {1u, 2u, 5u, 50u}) {
+      ticks = 0xFFFFFFF0u;
+      out.text.clear();
+      int pauses = 0;
+      bool ok = interpreter.Execute(slice);
+      while(ok && interpreter.IsRunning()) { pauses++; ok = interpreter.Continue(slice); }
+      assert(ok && out.text == whole && pauses > 0);
+    }
+    // Slice 0 with a clock: no limit, the clock is never read
+    ticks = 0u;
+    out.text.clear();
+    assert(interpreter.Execute() && !interpreter.IsRunning() && out.text == whole && ticks == 0u);
+    interpreter.SetClock(nullptr);
+    // Every call that runs code, compiles or sets the program ends a paused run
+    auto paused = [&]() { out.text.clear(); assert(interpreter.Execute(1u) && interpreter.IsRunning()); };
+    paused();
+    assert(interpreter.ResetGlobalVariableValue(0) && !interpreter.IsRunning() && !interpreter.Continue());
+    paused();
+    assert(interpreter.Compile(buf, size) && !interpreter.IsRunning() && !interpreter.Continue());
+    paused();
+    assert(interpreter.Execute() && out.text == whole);
+    paused();
+    assert(interpreter.CalculateRequiredSize() == size && !interpreter.IsRunning() && !interpreter.Continue());
+    assert(interpreter.Compile(buf, size));
+    paused();
+    interpreter.SetPgmBuffer(program.data(), program.size());
+    assert(!interpreter.IsRunning() && !interpreter.Continue() && error() == "Program not running");
+    // Globals can be read and set while paused, the run goes on with them
+    assert(interpreter.CalculateRequiredSize() == size && interpreter.Compile(buf, size));
+    paused();
+    assert(interpreter.SetGlobalVariableValue(0, 1));
+    while(interpreter.IsRunning()) assert(interpreter.Continue(1000u));
+    assert(out.text != whole && out.text.substr(0, 2) == "0 ");
+    release();
+  }
+  std::cout << "Interpreter slice tests passed\n";
+  std::cout << "Interpreter memory, globals and API tests passed\n";
 }
+
+// Interpreter fuzzing: the bundled scripts with characters and tokens deleted,
+// duplicated, swapped and inserted, and random token soup. Every input must
+// end in output or an error: no crash, no sanitizer report, no hang, and the
+// error position inside the text. LITTLEC_FUZZ_SEED and LITTLEC_FUZZ_COUNT
+// set the seed and the number of cases, SCRIPTS_DIR where the scripts are.
+static bool HostPos(void*, const int*, int, int& ret) { ret = 12345; return true; }
+static const LittleC::HostFunctionDesc HOST_FUZZ[] = {
+  {"GetAxisPosX", HostPos}, {"GetAxisPosY", HostPos}, {"GetAxisPosZ", HostPos},
+  {"GetMetricAxisPosX", HostPos}, {"GetMetricAxisPosY", HostPos}, {"GetMetricAxisPosZ", HostPos},
+  {"GetImperialAxisPosX", HostPos}, {"GetImperialAxisPosY", HostPos}, {"GetImperialAxisPosZ", HostPos},
+  {"IsLatheDiameterMode", HostPos}, {"twice", HostTwice, 1}, {"fail", HostFail},
+  {"log", HostLog, LittleC::ANY_ARGS, LittleC::ARGS_TYPED}, {"len", HostLen, 1, LittleC::ARGS_STRING},
+  {"note", HostVoid, 1, LittleC::ARGS_VALUES, LittleC::T_VOID}};
+static std::string fuzz_case;
+static void FuzzAlarm(int) {
+  static const char msg[] = "Interpreter fuzz case hangs, its text is in fuzz_hang.c\n";
+  FILE* f = fopen("fuzz_hang.c", "w");
+  if(f) { fwrite(fuzz_case.data(), 1, fuzz_case.size(), f); fclose(f); }
+  (void)!write(2, msg, sizeof(msg) - 1);
+  std::abort();
+}
+
+void interpreter_fuzz() {
+  const char* dir = getenv("SCRIPTS_DIR");
+  uint32_t seed = getenv("LITTLEC_FUZZ_SEED") ? (uint32_t)strtoul(getenv("LITTLEC_FUZZ_SEED"), nullptr, 10) : 1u;
+  int count = getenv("LITTLEC_FUZZ_COUNT") ? atoi(getenv("LITTLEC_FUZZ_COUNT")) : 3000;
+  std::vector<std::string> sources;
+  for(const char* name : {"Drilling.ms", "Enlarging.ms", "Facing.ls", "Facing.ms", "Grooving.ls", "ThreadMilling.ms", "Threading.ls", "Turning.ls"}) {
+    std::string path = std::string(dir ? dir : "Scripts") + "/" + name;
+    FILE* f = fopen(path.c_str(), "rb");
+    if(!f) continue;
+    std::string text;
+    char chunk[4096];
+    size_t n;
+    while((n = fread(chunk, 1, sizeof(chunk), f)) > 0) text.append(chunk, n);
+    fclose(f);
+    sources.push_back(text);
+  }
+  assert(!sources.empty());
+  // Directives and recursion, which the bundled scripts don't have
+  sources.push_back("#recursion_depth 20\nint n = 5; // N\n#private\nint calls;\n"
+                    "int fact(int k)\n{\n  calls++;\n  return (k < 2) ? 1 : k * fact(k - 1);\n}\n"
+                    "main()\n{\n  for(int i = 1; i <= n; i++) println(i, \" \", fact(i), \" \", calls);\n}\n");
+  static const char* const VOCABULARY[] = {
+    "int", "char", "void", "if", "else", "for", "do", "while", "switch", "case", "default", "return", "continue", "break",
+    "main", "f", "g", "x", "y", "print", "println", "puts", "putch", "abs", "sqrt", "muldiv", "hypot", "sinr", "cosr", "atan2", "min", "max", "clamp", "fp3", "fp9", "twice", "fail", "GetMetricAxisPosX",
+    "0", "1", "-1", "7", "255", "2147483647", "0x7FFFFFFF", "'a'", "'\\n'", "\"s\"", "\"a\\tb\"",
+    "+", "-", "*", "/", "%", "=", "+=", "-=", "*=", "/=", "%=", "++", "--", "==", "!=", "<", "<=", ">", ">=", "&&", "||", "!",
+    "?", ":", ",", "(", ")", "{", "}", ";", "&", "|", "~", "<<", "\\", "\"", "'", "/*", "*/", "//", "\n", " ",
+    "#", "\n#private\n", "\n#recursion_depth 3\n", "private", "recursion_depth", "1000", "1001"};
+  const int words = sizeof(VOCABULARY) / sizeof(VOCABULARY[0]);
+  std::mt19937 rnd(seed);
+  auto pick = [&](size_t n) { return n == 0 ? (size_t)0 : (size_t)(rnd() % n); };
+  // Tokens of a text, roughly: names, numbers, everything else one character
+  auto tokens = [](const std::string& s) {
+    std::vector<std::pair<size_t, size_t>> list;
+    for(size_t i = 0; i < s.size();) {
+      size_t j = i + 1;
+      if(isalnum((unsigned char)s[i]) || s[i] == '_') while(j < s.size() && (isalnum((unsigned char)s[j]) || s[j] == '_')) j++;
+      if(!isspace((unsigned char)s[i])) list.emplace_back(i, j - i);
+      i = j;
+    }
+    return list;
+  };
+  signal(SIGALRM, FuzzAlarm);
+  LittleC interpreter;
+  Output out;
+  out.limit = 1 << 16;
+  interpreter.SetOutput(Output::Append, &out);
+  interpreter.SetHostFunctions(HOST_FUZZ, sizeof(HOST_FUZZ) / sizeof(HOST_FUZZ[0]), &interpreter);
+  int compiled = 0, executed = 0;
+  for(int n = 0; n < count; n++) {
+    std::string s;
+    if(rnd() % 8 == 0) {
+      // Random token soup, sometimes inside a main()
+      int len = 1 + (int)pick(60);
+      for(int i = 0; i < len; i++) { s += VOCABULARY[pick(words)]; s += (rnd() % 3) ? " " : ""; }
+      if(rnd() % 2) s = "main(){" + s + "}";
+    } else {
+      s = sources[pick(sources.size())];
+      int edits = 1 + (int)pick(6);
+      for(int e = 0; e < edits && !s.empty(); e++) {
+        auto list = tokens(s);
+        size_t a = pick(s.size()), len = 1 + pick(10);
+        if(a + len > s.size()) len = s.size() - a;
+        switch(rnd() % 8) {
+          case 0: s.erase(a, len); break;                                     // delete characters
+          case 1: s.insert(a, s.substr(a, len)); break;                       // duplicate characters
+          case 2: s.insert(pick(s.size()), VOCABULARY[pick(words)]); break;   // insert a token
+          case 3: s[a] = (char)(32 + pick(95)); break;                        // change a character
+          default: {
+            if(list.size() < 2) break;
+            auto x = list[pick(list.size())], y = list[pick(list.size())];
+            if(x.first > y.first) std::swap(x, y);
+            int kind = rnd() % 3;
+            if(kind == 0) s.erase(x.first, x.second);                         // delete a token
+            else if(kind == 1) s.insert(x.first, s.substr(y.first, y.second) + " "); // copy a token
+            else if(x.first + x.second <= y.first) {                         // swap two tokens
+              std::string tx = s.substr(x.first, x.second), ty = s.substr(y.first, y.second);
+              s.replace(y.first, y.second, tx);
+              s.replace(x.first, x.second, ty);
+            }
+          }
+        }
+      }
+    }
+    fuzz_case = s;
+    alarm(10);
+    std::vector<char> text(s.begin(), s.end());
+    text.push_back('\0');
+    interpreter.SetPgmBuffer(text.data(), (int)text.size());
+    auto check_error = [&](bool ok) {
+      if(ok) { assert(interpreter.GetErrorText() == nullptr); return; }
+      assert(interpreter.GetErrorText() != nullptr);
+      const char* p = interpreter.GetErrorLinePtr();
+      if(p != nullptr) {
+        assert(p >= text.data() && interpreter.GetErrorLineLen() >= 0 && p + interpreter.GetErrorLineLen() <= text.data() + s.size());
+        assert(interpreter.GetErrorLine() >= 1);
+      }
+    };
+    int size = interpreter.CalculateRequiredSize();
+    bool ok = (size != 0);
+    check_error(ok);
+    if(ok) {
+      void* buf = ::operator new(size);
+      ok = interpreter.Compile(buf, size);
+      check_error(ok);
+      if(ok) {
+        compiled++;
+        int globals = interpreter.GetGlobalVariablesCnt();
+        for(int i = 0; i < globals; i++) {
+          char name[32];
+          const char* comment = nullptr;
+          int v = 0;
+          assert(interpreter.GetGlobalVariableName(i, name, sizeof(name)) && interpreter.GetGlobalVariableValue(i, v));
+          if(interpreter.GetGlobalVariableCommentPtr(i, comment)) assert(comment >= text.data() && comment <= text.data() + s.size());
+          if(rnd() % 2) interpreter.SetGlobalVariableValue(i, (int)rnd());
+        }
+        // Run in slices of random size, up to about 4,000,000 instructions, then the
+        // run is abandoned paused
+        auto sliced = [&]() {
+          uint32_t slice = 1u + (uint32_t)pick(5000);
+          bool done = interpreter.Execute(slice);
+          for(uint32_t used = slice; done && interpreter.IsRunning() && (used < 4000000u); used += slice) done = interpreter.Continue(slice);
+          check_error(done);
+          return done;
+        };
+        out.text.clear();
+        ok = sliced();
+        if(ok) executed++;
+        if(globals > 0) {
+          // Ends a paused run
+          check_error(interpreter.ResetGlobalVariableValue((int)pick(globals)));
+          assert(!interpreter.IsRunning());
+        }
+        out.text.clear();
+        if(sliced() && interpreter.IsRunning() && rnd() % 2) {
+          // Unsliced Execute() ends the paused run and starts a new one: give
+          // it no time, a slice of 1 pauses at once or ends
+          assert(interpreter.Execute(1u) || interpreter.GetErrorText() != nullptr);
+        }
+      }
+      // Text changed between CalculateRequiredSize() and Compile(): an error or a program,
+      // never a write past the buffer
+      if(!s.empty() && rnd() % 4 == 0) {
+        interpreter.SetPgmBuffer(text.data(), (int)text.size());
+        if(interpreter.CalculateRequiredSize() == size) {
+          text[pick(s.size())] = (char)(32 + pick(95));
+          check_error(interpreter.Compile(buf, size));
+        }
+      }
+      ::operator delete(buf);
+    }
+    alarm(0);
+  }
+  std::cout << "Interpreter fuzzing passed: seed " << seed << ", " << count << " cases, " << compiled << " compiled, " << executed << " ran to the end\n";
+}
+
 // What GrblComm relies on in Decimal32: FromString() tells how many characters
 // the number took, ToFixedPoint() gives exact counts.
 void decimal_tests() {
@@ -1052,4 +1975,4 @@ void decimal_tests() {
   std::cout << "Decimal32 parsing and fixed point tests passed\n";
 }
 
-int main() { comm_tests(); status_after_cmd_tests(); probe_tests(); status_fields_tests(); host_command_tests(); tool_table_tests(); decimal_tests(); sender_tests(); line_number_tests(); tool_change_tests(); interpreter_tests(); }
+int main() { comm_tests(); status_after_cmd_tests(); probe_tests(); status_fields_tests(); host_command_tests(); tool_table_tests(); decimal_tests(); sender_tests(); line_number_tests(); tool_change_tests(); interpreter_tests(); interpreter_fuzz(); }

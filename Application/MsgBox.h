@@ -51,6 +51,20 @@ class MsgBox
     Result Setup(const char* title, const char* text, uint8_t title_scale = 2u);
 
     // *************************************************************************
+    // ***   Public: SetLeftButton function   **********************************
+    // *************************************************************************
+    // * Label of the left button, "" - no left button. Setup() sets
+    // * "Continue": call it between Setup() and Show().
+    void SetLeftButton(const char* label);
+
+    // *************************************************************************
+    // ***   Public: SetRightButton function   *********************************
+    // *************************************************************************
+    // * Label of the right button, "" - no right button. Setup() sets
+    // * "Cancel": call it between Setup() and Show().
+    void SetRightButton(const char* label);
+
+    // *************************************************************************
     // ***   Set callback function   *******************************************
     // *************************************************************************
     void SetCallback(AppTask* task, CallbackPtr func = nullptr, void* param = nullptr);

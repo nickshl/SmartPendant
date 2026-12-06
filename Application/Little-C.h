@@ -2,318 +2,435 @@
 //  @file Little-C.h
 //  @author Nicolai Shlapunov
 //
-//  @details Application: Little C interpreter, header
+//  @details LittleC: compiler of a small subset of C to bytecode and the
+//           virtual machine that runs it, header. Named in tribute to Herbert
+//           Schildt's Little C. The class uses no dynamic memory: the host
+//           gives it a buffer.
 //
-//  @section ORIGIN
-//
-//   Based on the Little C interpreter by Herbert Schildt, published in
-//   "Building Your Own C Interpreter", Dr. Dobb's Journal, August 1989, and
-//   in his books(Osborne/McGraw-Hill). The original code was published
-//   without an open source license, so the parts derived from it are NOT
-//   covered by the BSD-3-Clause license of this project.
-//
-//  @copyright Modifications Copyright (c) 2025, Devtronic & Nicolai Shlapunov
+//  @copyright Copyright (c) 2026, Devtronic & Nicolai Shlapunov
 //             All rights reserved.
+//
+//  @section LICENSE
+//
+//   SPDX-License-Identifier: BSD-3-Clause
+//
+//  @section SUPPORT
+//
+//   Devtronic invests time and resources providing this open source code,
+//   please support Devtronic and open-source hardware/software by
+//   donations and/or purchasing products from Devtronic.
 //
 //******************************************************************************
 
-// *****************************************************************************
-// ***   A Little C interpreter   **********************************************
-// *****************************************************************************
+#ifndef Little_C_h
+#define Little_C_h
 
-// Include for INT32_MAX
+// *****************************************************************************
+// ***   Includes   ************************************************************
+// *****************************************************************************
 #include <stdint.h>
-// Include for va_list
 #include <stdarg.h>
 
-// Maximum number of functions
-#define NUM_FUNC 100
+// *****************************************************************************
+// ***   Defines   *************************************************************
+// *****************************************************************************
+// Each of them can be defined before this header is included
 
-// Maximum number of variables. Includes global variables variables stack for
-// local variables.
-#define NUM_VARS 200
+// Type of bytecode addresses and program text offsets: uint16_t limits the
+// program text and the bytecode to 64 KB each, uint32_t to 4 GB
+#ifndef LITTLEC_ADDR_TYPE
+#define LITTLEC_ADDR_TYPE uint16_t
+#endif
 
-// Maximum interpreter nesting depth(nested blocks, function calls and
-// parenthesized expressions). Each level of program nesting recurses on the
-// stack, so the depth must be limited to prevent stack overflow.
-#define NEST_DEPTH_MAX 10
+// Maximum nesting at compile time: statements, parentheses, calls, prefix
+// operators, assignments in assignments. The compiler recurses over it, so it
+// limits the native stack: on a Cortex-M4(GCC -Os) up to 184 bytes a level
+// plus about 480 bytes, about 4.2 KB for 20.
+#ifndef LITTLEC_NEST_DEPTH_MAX
+#define LITTLEC_NEST_DEPTH_MAX 20
+#endif
 
-// Count work across loop iterations, not just recursive nesting. Each
-// public evaluation gets a fresh budget so a runaway script cannot lock
-// the Application task indefinitely.
-#define TOKEN_BUDGET 250000
+// Execution budget of each global initializer(in Compile() and in
+// ResetGlobalVariableValue()), in VM instructions. 0 - no limit. Execute() and
+// Continue() have slices instead.
+#ifndef LITTLEC_EXECUTION_BUDGET
+#define LITTLEC_EXECUTION_BUDGET 1000000
+#endif
 
+// With a clock, a slice of Execute()/Continue() reads it every this many VM
+// instructions
+#ifndef LITTLEC_CLOCK_CHECK
+#define LITTLEC_CLOCK_CHECK 256
+#endif
+
+// Maximum number of characters one output callback call produces
+#ifndef LITTLEC_OUTPUT_MAX
+#define LITTLEC_OUTPUT_MAX 100
+#endif
+
+// *****************************************************************************
+// ***   LittleC Class   *******************************************************
+// *****************************************************************************
 class LittleC
 {
   public:
-
-    // Output callback: printf-style format and its arguments, ready to pass to
-    // vsnprintf(). Format is never a text from the script: script strings are
-    // passed as "%s" arguments. One call produces at most one token(80
-    // characters) or one number, so a host that streams output needs a
-    // buffer of about 100 bytes. Returns false to stop the execution(output
-    // buffer is full, write error, etc.) - it ends with "Output aborted" error.
+    // Output: printf-style format and arguments for vsnprintf(), false stops
+    // the script with "Output aborted"
     typedef bool (*OutputCallback)(void* obj_ptr, const char* fmt, va_list args);
 
-    // *************************************************************************
-    // ***   Set buffer with program   *****************************************
-    // *************************************************************************
-    void SetPgmBuffer(char* p_text, int size);
+    // Clock for slices of Execute()/Continue(): any tick that counts up and
+    // wraps around(milliseconds, timer ticks)
+    typedef uint32_t (*ClockFunction)();
+
+    // Types of values: results of functions, types of typed arguments.
+    // T_INT and T_FP1...T_FP9 must stay sequential: the fixed-point type with
+    // N decimals is T_INT + N.
+    enum Type : uint8_t
+    {
+      T_VOID, // no value
+      T_STR,  // string: the value is for GetString()
+      T_CHAR, // 8 bit signed
+      T_INT,  // 32 bit
+      T_FP1,  // fixed-point with 1 decimal
+      T_FP2,
+      T_FP3,
+      T_FP4,
+      T_FP5,
+      T_FP6,
+      T_FP7,
+      T_FP8,
+      T_FP9   // fixed-point with 9 decimals
+    };
+
+    // How a function gets its arguments
+    enum ArgsKind : uint8_t
+    {
+      ARGS_VALUES, // int or char values: args[i]
+      ARGS_TYPED,  // any value but void, each with its type: args[2 * i] is
+                   // the value, args[2 * i + 1] its type(like print())
+      ARGS_STRING  // strings: args[i] is for GetString()
+    };
+
+    // Any number of arguments
+    static const int ANY_ARGS = -1;
+
+    // Host function: args holds the count arguments, ret receives the result
+    // (ignored for T_VOID, cut to 8 bits for T_CHAR). false stops the script
+    // with "Function failed".
+    typedef bool (*HostFunction)(void* obj_ptr, const int* args, int count, int& ret);
+
+    // Description of a host function: {"name", func} is an int function
+    // without arguments
+    struct HostFunctionDesc
+    {
+      const char* name;           // name used by scripts
+      HostFunction func;          // the function
+      int args = 0;               // number of arguments, ANY_ARGS - any
+      uint8_t kind = ARGS_VALUES; // how it gets the arguments
+      uint8_t type = T_INT;       // result type: T_VOID, T_CHAR, T_INT or T_FPn
+    };
 
     // *************************************************************************
     // ***   Public: SetOutput   ***********************************************
     // *************************************************************************
-    void SetOutput(OutputCallback clbk, void* obj_ptr) {output_clbk = clbk; output_obj = obj_ptr;}
+    // * Sets the output callback. Without one the output is discarded.
+    void SetOutput(OutputCallback clbk, void* obj_ptr);
 
     // *************************************************************************
-    // ***   Public: Prescan   *************************************************
+    // ***   Public: SetClock   ************************************************
     // *************************************************************************
-    bool Prescan();
+    // * Sets the clock: slices of Execute()/Continue() are in its ticks.
+    // * Without one(nullptr) slices are in VM instructions.
+    void SetClock(ClockFunction clk);
+
+    // *************************************************************************
+    // ***   Public: SetHostFunctions   ****************************************
+    // *************************************************************************
+    // * Sets the table of host functions. The table must stay alive. Set it
+    // * before CalculateRequiredSize().
+    void SetHostFunctions(const HostFunctionDesc* table, int count, void* obj_ptr);
+
+    // *************************************************************************
+    // ***   Public: SetPgmBuffer   ********************************************
+    // *************************************************************************
+    // * Sets the program text: size bytes or up to a null character. The text
+    // * must stay unchanged and alive until the next SetPgmBuffer(). Clears
+    // * the program and the error.
+    void SetPgmBuffer(const char* text, int size);
+
+    // *************************************************************************
+    // ***   Public: CalculateRequiredSize   ***********************************
+    // *************************************************************************
+    // * Checks the syntax and counts the bytes of the buffer for Compile():
+    // * globals, tables, bytecode, stack. Compiles the whole program without
+    // * writing anything. 0 - error, see GetErrorText().
+    int CalculateRequiredSize();
+
+    // *************************************************************************
+    // ***   Public: Compile   *************************************************
+    // *************************************************************************
+    // * Compiles the program into buf(4-byte aligned, at least
+    // * CalculateRequiredSize() bytes) and runs the global initializers. Calls
+    // * CalculateRequiredSize() itself if the host didn't, so a fixed buffer
+    // * works too: "Buffer too small" if it isn't enough. The buffer must stay
+    // * alive until the next SetPgmBuffer().
+    bool Compile(void* buf, int size);
 
     // *************************************************************************
     // ***   Public: Execute   *************************************************
     // *************************************************************************
-    bool Execute();
+    // * Starts main(). Public globals keep their values between runs, those
+    // * below #private are initialized again first. Runs to the
+    // * end, or pauses before the next instruction when the slice is used
+    // * up: clock ticks with a clock, VM instructions without one, 0 - no
+    // * limit. IsRunning() tells a pause from the end, Continue() goes on.
+    // * false - error.
+    bool Execute(uint32_t slice = 0u);
+
+    // *************************************************************************
+    // ***   Public: Continue   ************************************************
+    // *************************************************************************
+    // * Runs the next slice of a paused run, like Execute(). false - error,
+    // * also when nothing is paused. Any other call that runs code, compiles
+    // * or sets the program ends a paused run.
+    bool Continue(uint32_t slice = 0u);
+
+    // *************************************************************************
+    // ***   Public: IsRunning   ***********************************************
+    // *************************************************************************
+    // * Execute()/Continue() paused in the middle of the run
+    inline bool IsRunning() {return running;}
 
     // *************************************************************************
     // ***   Public: GetGlobalVariablesCnt   ***********************************
     // *************************************************************************
-    int GetGlobalVariablesCnt() {return gvar_index;}
+    // * Globals the host sees: those above #private, all without it. The
+    // * getters and setters below refuse other indices.
+    inline int GetGlobalVariablesCnt() {return compiled ? (int)public_cnt : 0;}
 
     // *************************************************************************
     // ***   Public: GetGlobalVariableName   ***********************************
     // *************************************************************************
-    bool GetGlobalVariableName(int variable_idx, char* ptr, int n);
+    // * Copies the name, cut to n - 1 characters and null-terminated
+    bool GetGlobalVariableName(int idx, char* ptr, int n);
 
     // *************************************************************************
     // ***   Public: GetGlobalVariableValue   **********************************
     // *************************************************************************
-    bool GetGlobalVariableValue(int variable_idx, int& val);
+    bool GetGlobalVariableValue(int idx, int& val);
 
     // *************************************************************************
     // ***   Public: SetGlobalVariableValue   **********************************
     // *************************************************************************
-    bool SetGlobalVariableValue(int variable_idx, int val);
+    bool SetGlobalVariableValue(int idx, int val);
 
     // *************************************************************************
     // ***   Public: ResetGlobalVariableValue   ********************************
     // *************************************************************************
-    bool ResetGlobalVariableValue(int variable_idx);
+    // * Runs the initializer of the global again
+    bool ResetGlobalVariableValue(int idx);
 
     // *************************************************************************
     // ***   Public: GetGlobalVariableCommentPtr   *****************************
     // *************************************************************************
-    bool GetGlobalVariableCommentPtr(int variable_idx, const char*& ptr);
+    // * Pointer to the text after "//" on the line of the global's name,
+    // * leading blanks skipped. The comment ends at the end of the line.
+    bool GetGlobalVariableCommentPtr(int idx, const char*& ptr);
+
+    // *************************************************************************
+    // ***   Public: GetString   ***********************************************
+    // *************************************************************************
+    // * Text of a string argument of a host function(escapes decoded), cut to
+    // * n - 1 characters and null-terminated. Returns the length of the whole
+    // * string like snprintf(): n or more means it was cut. -1 - the value
+    // * isn't a string or there is no buffer.
+    int GetString(int value, char* ptr, int n);
 
     // *************************************************************************
     // ***   Public: GetErrorText   ********************************************
     // *************************************************************************
-    // Error of the last Prescan(), Execute() or ResetGlobalVariableValue() call,
-    // nullptr if there was no error. These calls and SetPgmBuffer() clear it.
-    const char* GetErrorText() {return error_text;}
+    // * Error of the last call, nullptr - no error
+    inline const char* GetErrorText() {return error_text;}
 
     // *************************************************************************
     // ***   Public: GetErrorLine   ********************************************
     // *************************************************************************
-    // Line of the error, starts from 1
-    int GetErrorLine() {return error_line;}
+    // * Line of the error, from 1
+    inline int GetErrorLine() {return error_line;}
 
     // *************************************************************************
     // ***   Public: GetErrorLinePtr   *****************************************
     // *************************************************************************
-    // Line of the program with the error up to the error position(not
-    // null-terminated, see GetErrorLineLen()). nullptr if error has no position
-    // in the program.
-    const char* GetErrorLinePtr() {return error_line_ptr;}
+    // * Line of the error in the program text after leading blanks, nullptr -
+    // * error without position
+    inline const char* GetErrorLinePtr() {return error_line_ptr;}
 
     // *************************************************************************
     // ***   Public: GetErrorLineLen   *****************************************
     // *************************************************************************
-    int GetErrorLineLen() {return error_line_len;}
+    // * Length of the line up to the position of the error
+    inline int GetErrorLineLen() {return error_line_len;}
 
   private:
-    enum tok_types {UNDEFTT, DELIMITER, IDENTIFIER, NUMBER, KEYWORD, TEMP, STRING, BLOCK};
+    // Address type, no address marker
+    typedef LITTLEC_ADDR_TYPE Addr;
 
-    // Add additional C keyword tokens here
-    enum tokens {UNDEFTOK, ARG, VOID, CHAR, INT, IF, ELSE, FOR, DO, WHILE, SWITCH, CASE, DEFAULT, RETURN, CONTINUE, BREAK, END};
-
-    // Add additional double operators here (such as ->)
-    enum double_ops {LT = 1, LE, GT, GE, EQ, NE, LS, RS, INC, DEC, ADD, SUB, MUL, DIV, MOD, AND, OR};
-
-    // These are the constants used to call sntx_err() when
-    // a syntax error occurs. Add more if you like.
-    // NOTE: SYNTAX is a generic error message used when
-    // nothing else seems appropriate.
-    enum error_msg
+    // Function table entry
+    struct Function
     {
-      SYNTAX, UNBAL_PARENS, NO_EXP, NOT_VAR, NOT_STRING, PARAM_ERR, SEMI_EXPECTED, UNBAL_BRACES, FUNC_UNDEF, TYPE_EXPECTED,
-      NEST_FUNC, RET_NOCALL, PAREN_EXPECTED, WHILE_EXPECTED, QUOTE_EXPECTED, TOO_MANY_LVARS, DIV_BY_ZERO,
-      DUP_VAR, DUP_FUNC, TOO_LONG_TOKEN, BRACE_EXPECTED, COLON_EXPECTED, UNDEFINED_TOKEN,
-      TOO_MANY_FUNCS, TOO_MANY_GVARS, TOO_DEEP_NESTING, EXECUTION_LIMIT, MAIN_NOT_FOUND, OUTPUT_ABORTED, END_ERR
+      Addr name;     // offset of the name in the text
+      Addr addr;     // bytecode address
+      uint8_t type;  // return type
+      uint8_t args;  // number of parameters
+      uint16_t frame; // frame size in slots
     };
 
-    const char* prog = nullptr;  // current location in source code
-    const char* p_buf = nullptr; // points to start of program buffer
-    int p_buf_size = 0;          // size of program buffer, needed to validate calculated indexes
+    // Global variable table entry
+    struct Global
+    {
+      Addr name;     // offset of the name in the text
+      Addr init;     // bytecode address of the initializer
+      uint8_t type;  // type
+    };
+
+    // Local variable(compile time only, kept in the stack area)
+    struct Local
+    {
+      Addr name;     // offset of the name in the text
+      uint8_t type;  // type
+      uint8_t slot;  // slot in the frame
+    };
+
+    // Loop or switch being compiled
+    struct Breakable;
+
+    // Compiler state
+    struct Ctx;
+
+    // Program text and its size
+    const char* text = nullptr;
+    uint32_t text_size = 0u;
 
     // Output callback and its object
-    OutputCallback output_clbk = nullptr;
+    OutputCallback output = nullptr;
     void* output_obj = nullptr;
 
-    // Error: message, line, offending line and its length
+    // Clock for slices
+    ClockFunction clock = nullptr;
+
+    // Host functions, their count and object
+    const HostFunctionDesc* host = nullptr;
+    uint32_t host_cnt = 0u;
+    void* host_obj = nullptr;
+
+    // Sizes found by CalculateRequiredSize()
+    uint32_t required_size = 0u;
+    uint32_t code_size = 0u;
+    uint32_t stack_size = 0u;
+    uint32_t globals_cnt = 0u;
+    uint32_t functions_cnt = 0u;
+    // Globals before #private: the only ones the host sees
+    uint32_t public_cnt = 0u;
+
+    // Parts of the buffer, set by Compile()
+    int* globals = nullptr;
+    int* stack = nullptr;
+    Function* functions = nullptr;
+    Global* globals_tab = nullptr;
+    uint8_t* code = nullptr;
+    // Compile() was successful
+    bool compiled = false;
+
+    // Paused run: next instruction, stack and frame
+    bool running = false;
+    uint32_t run_pc = 0u;
+    int* run_sp = nullptr;
+    int* run_fp = nullptr;
+
+    // Error state
     const char* error_text = nullptr;
     int error_line = 0;
     const char* error_line_ptr = nullptr;
     int error_line_len = 0;
 
-    // Token
-    char token[80];
-    char token_type;
-    char tok;
-    const char* token_ptr;
+    // *************************************************************************
+    // ***   Private: Compiler   ***********************************************
+    // *************************************************************************
+    bool CompilePass(uint8_t pass, uint32_t& locate);
+    bool PreScanFunctions(Ctx& c);
+    bool TopDeclaration(Ctx& c);
+    bool Directive(Ctx& c);
+    bool OwnLine(Ctx& c);
+    bool GlobalDeclaration(Ctx& c, uint8_t type, uint32_t name);
+    bool FunctionDefinition(Ctx& c, uint8_t type, uint32_t name);
+    bool Block(Ctx& c);
+    bool Statement(Ctx& c);
+    bool StatementBody(Ctx& c);
+    bool LocalDeclaration(Ctx& c);
+    bool IfStatement(Ctx& c);
+    bool WhileStatement(Ctx& c);
+    bool DoStatement(Ctx& c);
+    bool ForStatement(Ctx& c);
+    bool SwitchStatement(Ctx& c);
+    bool CaseLabel(Ctx& c);
+    bool JumpStatement(Ctx& c);
+    bool ReturnStatement(Ctx& c);
+    bool Expr(Ctx& c, uint8_t min_prec, uint8_t& type);
+    bool Conditional(Ctx& c, uint8_t& type);
+    bool Unary(Ctx& c, uint8_t min_prec, uint8_t& type);
+    bool Primary(Ctx& c, uint8_t min_prec, uint8_t& type);
+    bool Variable(Ctx& c, uint32_t name, uint8_t min_prec, uint8_t& type);
+    bool Call(Ctx& c, uint32_t name, uint8_t& type);
+    bool Arguments(Ctx& c, uint8_t kind, uint32_t& count);
+    bool ConstExpr(Ctx& c, uint8_t min_prec, int& value);
+    bool FindVariable(Ctx& c, uint32_t name, bool& global, uint8_t& type, uint32_t& index);
+    bool Numeric(Ctx& c, uint8_t type);
+    bool Expect(Ctx& c, uint8_t tok, const char* error);
+    bool Enter(Ctx& c);
+    uint32_t Builtin(uint32_t name);
 
-    int functos = 0;    // index to top of function call stack
-    int func_index = 0; // index into function table
-    int gvar_index = 0; // index into global variable table
-    int lvartos = 0;    // index into local variable stack
-    int nest_depth = 0; // current nesting depth(blocks, calls, parentheses) to guard the native stack
-    int tokens_remaining = TOKEN_BUDGET;
+    // *************************************************************************
+    // ***   Private: Code generation   ****************************************
+    // *************************************************************************
+    bool Emit(Ctx& c, uint8_t byte);
+    bool EmitOp(Ctx& c, uint8_t op, int effect);
+    bool EmitOp(Ctx& c, uint8_t op, int effect, uint8_t operand);
+    bool EmitAddr(Ctx& c, uint32_t addr);
+    bool EmitJump(Ctx& c, uint8_t op, int effect, uint32_t& chain);
+    bool EmitPush(Ctx& c, int value);
+    void Patch(Ctx& c, uint32_t chain, uint32_t target);
 
-    // Data type structure
-    struct data_type
-    {
-      int type;  // type of variable
-      int value; // value of variable
-    };
+    // *************************************************************************
+    // ***   Private: Tokenizer   **********************************************
+    // *************************************************************************
+    bool Next(Ctx& c);
+    bool Number(Ctx& c);
+    bool Literal(Ctx& c, char quote);
+    bool Escape(uint32_t& pos, int& value);
+    char At(uint32_t pos);
+    uint32_t NameLen(uint32_t pos);
+    bool NameEq(uint32_t a, uint32_t b);
+    bool NameIs(uint32_t a, const char* str);
 
-    // Function return value
-    data_type ret_data = {0};
-
-    // An array of these structures will hold the info
-    // associated with global and local variables
-    struct var_type
-    {
-      const char* name; // pointer to variable name in the program, should point to the first character
-      data_type data;   // variable type and data
-    };
-    // Variables stack
-    var_type var_stack[NUM_VARS];
-
-    // Functions table structure
-    struct func_type
-    {
-      const char* func_name; // pointer to function name in the program, should point to the first character
-      const char* loc;       // location of entry point in file
-      int ret_type;          // return type of function
-    };
-    // Functions table
-    func_type func_table[NUM_FUNC];
-
-    // This is the value used to to find start of all local variables pushed in the function
-    int call_stack[NUM_FUNC];
-
-    // Keyword lookup table structure
-    struct commands
-    {
-      const char* command;
-      char tok;
-    };
-
-    // Keyword lookup table
-    static const commands table[15];
-
-    // Error messages lookup table
-    struct err_msg
-    {
-      error_msg err;
-      const char* msg;
-    };
-
-    // Error messages
-    static const err_msg errors[30];
-
+    // *************************************************************************
+    // ***   Private: Virtual machine   ****************************************
+    // *************************************************************************
+    bool Run(uint32_t pc, int* sp, int* fp, uint32_t slice, uint32_t limit);
+    bool Output(const char* fmt, ...)
 #if defined(__GNUC__)
-    // GCC and Clang check format string against arguments at compile time
-    bool Output(const char* fmt, ...) __attribute__((format(printf, 2, 3)));
-#else
-    bool Output(const char* fmt, ...);
+      __attribute__((format(printf, 2, 3)))
 #endif
-    void ClearError() {error_text = nullptr; error_line = 0; error_line_ptr = nullptr; error_line_len = 0;}
+      ;
+    bool PrintString(uint32_t pos);
+    bool PrintFixed(int value, uint32_t decimals);
 
-    bool interp_block(void);
-    int find_func(const char* name);
-    bool decl_global(void);
-    bool decl_local(void);
-    bool call(data_type& data);
-    bool get_args(int& count);
-    bool get_params(int count);
-    bool func_ret(void);
-    bool local_push(var_type i);
-    bool func_pop(int& param);
-    bool func_push(int i);
-    int  get_var_index(char* var_name);
-    bool find_var_by_index(int var_index, data_type& data);
-    bool assign_var_by_index(int var_index, data_type data);
-    bool assign_var(char* var_name, data_type data);
-    bool find_var(char* s, data_type& data);
-    bool is_var(char* s);
-    bool exec_if(void);
-    bool exec_while(void);
-    bool exec_do(void);
-    bool exec_for(void);
-    bool exec_switch(void);
-    bool find_eob(void);
-    bool eval_exp(data_type& data, bool evaluate_comma = false);
-    bool eval_exp00(data_type& data, bool evaluate_comma = true);
-    bool eval_exp0(data_type& data);
-    bool eval_exp1(data_type& data);
-    bool eval_exp2(data_type& data);
-    bool eval_exp3(data_type& data);
-    bool eval_exp4(data_type& data);
-    bool eval_exp5(data_type& data);
-    bool atom(data_type& data);
-    bool sntx_err(int error, bool result = true);
-    bool get_token(void);
-    bool get_string_token(int idx);
-    void putback(void);
-    int look_up(char* s);
-    int internal_func(char* s);
-    int isdelim(char c);
-    int iswhite(char c);
-    bool strcomp(const char* str1, const char* str2);
-
-    // "Standard library" functions are declared here so
-    // they can be put into the internal function table that
-    // follows.
-    bool no_arg_func(); // Helper function to prevent copy-paste for functions without arguments
-
-    bool call_putch(data_type&);
-    bool call_puts(data_type&);
-    bool call_printfp(data_type&);
-    bool call_print(data_type&);
-    bool call_println(data_type&);
-    bool call_abs(data_type&);
-    bool call_sqrt(data_type&);
-
-    // SmartPendant specific functions
-    bool call_getaxisposx(data_type&);
-    bool call_getaxisposy(data_type&);
-    bool call_getaxisposz(data_type&);
-    bool call_getmetricaxisposx(data_type&);
-    bool call_getmetricaxisposy(data_type&);
-    bool call_getmetricaxisposz(data_type&);
-    bool call_getimperialaxisposx(data_type&);
-    bool call_getimperialaxisposy(data_type&);
-    bool call_getimperialaxisposz(data_type&);
-    bool call_islathediametermode(data_type&);
-
-    // Internal functions structure definition
-    struct intern_func_type
-    {
-      const char* f_name;  // function name
-      bool (LittleC::*p)(data_type&); // pointer to the function
-    };
-
-    // Internal functions table
-    static const intern_func_type intern_func[];
+    // *************************************************************************
+    // ***   Private: Errors   *************************************************
+    // *************************************************************************
+    bool Error(Ctx& c, const char* error);
+    void RuntimeError(const char* error, uint32_t pc);
+    void SetError(const char* error, uint32_t pos);
+    void SetErrorPos(uint32_t pos);
 };
+
+#endif

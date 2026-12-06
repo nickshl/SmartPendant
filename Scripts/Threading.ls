@@ -80,7 +80,7 @@ main()
         // Find shift by multiplying current depth by 0.577(for 60 degree threads)
         int shift = ((start_diameter - current_diameter) / 2 * 577) / 1000;
         // Move tool to shift position
-        println("G1 Z", printfp(start_z_position + full_shift - shift, 1000), " F60");
+        println("G1 Z", fp3(start_z_position + full_shift - shift), " F60");
       }
       else if(infeed == 2) // Incremental Infeed
       {
@@ -89,11 +89,11 @@ main()
         // Move tool to shift position, every second pass - to the opposite side
         if(flank_side)
         {
-          println("G1 Z", printfp(start_z_position - full_shift + shift, 1000), " F60");
+          println("G1 Z", fp3(start_z_position - full_shift + shift), " F60");
         }
         else
         {
-          println("G1 Z", printfp(start_z_position + full_shift - shift, 1000), " F60");
+          println("G1 Z", fp3(start_z_position + full_shift - shift), " F60");
         }
         // Change side for the next pass
         flank_side = !flank_side;
@@ -108,17 +108,17 @@ main()
       spring_passes_left--;
     }
     // Move tool to workpiece
-    println("G1 X", printfp(current_diameter, 1000), " F60");
+    println("G1 X", fp3(current_diameter), " F60");
     // Make a pass
-    println("G33 Z", printfp(start_z_position - length, 1000), " K", printfp(pitch, 1000));
+    println("G33 Z", fp3(start_z_position - length), " K", fp3(pitch));
     // Move tool away from part: 0.5 mm above start diameter to be out of the thread
-    println("G0 X", printfp(start_diameter + 1000, 1000));
+    println("G0 X", fp3(start_diameter + 1000));
     // Move tool to base position
-    println("G0 Z", printfp(start_z_position, 1000));
+    println("G0 Z", fp3(start_z_position));
   }
 
   // Move tool to the start diameter
-  println("G0 X", printfp(start_diameter, 1000));
+  println("G0 X", fp3(start_diameter));
 
   // Restore modal state. Spindle state is restored too, so stop it after that.
   println("M72; Restore modal state");

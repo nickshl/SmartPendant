@@ -19,19 +19,44 @@ static bool Append(void* obj_ptr, const char* fmt, va_list args) {
   return true;
 }
 
+// Registers the pendant's host functions(GCodeGeneratorScr::HOST_FUNCTIONS).
+// run.py defines it only for the current interpreter: the baseline has its
+// position getters built in and never calls it.
+void RegisterHostFunctions(LittleC& interpreter);
+
+// Error text the way the pendant shows it
+template<class T> std::string ErrorText(T& interpreter) {
+  std::string out = interpreter.GetErrorText() ? interpreter.GetErrorText() : "Unknown error";
+  if(interpreter.GetErrorLinePtr()) out += " in line " + std::to_string(interpreter.GetErrorLine()) + "\n" + std::string(interpreter.GetErrorLinePtr(), interpreter.GetErrorLineLen());
+  return out;
+}
+
 // run.py builds this file against the interpreter of BASELINE_REF too, which
-// may still have the output buffer instead of the callback: the overload for
-// the callback is taken when LittleC has SetOutput(), the other one otherwise.
-template<class T> auto Run(T& interpreter, std::string& out, int) -> decltype(interpreter.SetOutput(nullptr, nullptr), bool()) {
+// may have an older API. The overloads are ranked by the last argument(0 is
+// an int): the compiled interpreter with host functions is taken when LittleC
+// has SetHostFunctions(), the output callback when it has SetOutput(), the
+// output buffer otherwise.
+template<class T> auto Run(T& interpreter, std::string& out, int) -> decltype(interpreter.SetHostFunctions(nullptr, 0, nullptr), bool()) {
+  RegisterHostFunctions(interpreter);
   interpreter.SetOutput(Append, &out);
-  bool result = interpreter.Prescan() && interpreter.Execute();
-  if(!result) {
-    out = interpreter.GetErrorText() ? interpreter.GetErrorText() : "Unknown error";
-    if(interpreter.GetErrorLinePtr()) out += " in line " + std::to_string(interpreter.GetErrorLine()) + "\n" + std::string(interpreter.GetErrorLinePtr(), interpreter.GetErrorLineLen());
+  int size = interpreter.CalculateRequiredSize();
+  bool result = (size != 0);
+  std::vector<uint32_t> buf;
+  if(result) {
+    buf.resize((size + 3) / 4);
+    result = interpreter.Compile(buf.data(), size);
   }
+  if(result) result = interpreter.Execute();
+  if(!result) out = ErrorText(interpreter);
   return result;
 }
-template<class T> bool Run(T& interpreter, std::string& out, long) {
+template<class T> auto Run(T& interpreter, std::string& out, long) -> decltype(interpreter.SetOutput(nullptr, nullptr), bool()) {
+  interpreter.SetOutput(Append, &out);
+  bool result = interpreter.Prescan() && interpreter.Execute();
+  if(!result) out = ErrorText(interpreter);
+  return result;
+}
+template<class T> bool Run(T& interpreter, std::string& out, ...) {
   std::vector<char> output(1024 * 1024);
   interpreter.SetOutputBuf(output.data(), output.size());
   bool result = interpreter.Prescan();

@@ -476,7 +476,7 @@ def menu_limits(c):
                 if ok:
                     positive_feed(c, lines)
                 else:
-                    c.expect("execution limit exceeded" in err or "doesn't fit into buffer" in err, "script error at a value the menu allows:", err.splitlines()[0] if err else "")
+                    c.expect("doesn't fit" in err, "script error at a value the menu allows:", err.splitlines()[0] if err else "")
 
 @check
 def parameters_kept(c):
@@ -1006,9 +1006,8 @@ def threading(c):
 # ******************************************************************************
 @check
 def large_jobs(c):
-    """A big job still fits the interpreter's token budget(TOKEN_BUDGET in
-    Little-C.h). The budget is not far above these: 1 um steps over a long
-    distance are refused, with a message."""
+    """A big job runs to the end in slices(Execute()/Continue(), as on the
+    pendant) and gives a whole program"""
     jobs = [("Drilling.ms", (0, 0, 0), dict(drill_distance=100000, drill_stepover=1000)),
             ("Enlarging.ms", (0, 0, 0), dict(hole_diameter=50000, stepover=500)),
             ("ThreadMilling.ms", (0, 0, 0), dict(thread_depth=30000, thread_pitch=500, thread_diameter=8000, endmill_diameter=6000)),
@@ -1033,6 +1032,32 @@ def bad_parameters(c):
         ok, lines, err = run(script, checked=True, buf=65536, **params)
         c.case()
         c.expect(not ok and err, "expected a script error")
+
+@check
+def error_messages(c):
+    """An error fits the message box: the message, "in line N:" and the end of
+    the script line up to the error, each at most 31 characters
+    (GCodeGeneratorScr::ERROR_LINE_MAX); every interpreter message fits"""
+    width = 31
+    text = (ROOT / "Application" / "Little-C.cpp").read_text()
+    for msg in re.findall(r'static const char\* const ERR_\w+ *= "([^"]*)"', text):
+        c.case()
+        c.expect(len(msg) <= width, "interpreter message longer than a line of the message box:", msg)
+    cases = [
+        # Loading: a short line is shown up to the error
+        ("main()\n{\n  print(1); #private\n}\n", ["Directive not on its own line", "in line 3:", "print(1); #"]),
+        # Running: a long line shows its end, where the error is
+        ("int d = 1000; // D\nmain()\n{\n  println(\"G1 X\", d, \" Y\", d * 2, \" Z\", d / (d - 1000));\n}\n",
+         ["Division by zero", "in line 4:", '... d * 2, " Z", d / (d - 1000)']),
+    ]
+    for i, (source, expected) in enumerate(cases):
+        path = Path(RUNNER["dir"]) / ("error%d.ms" % i)
+        path.write_text(source)
+        ok, lines, err = run(path, checked=True)
+        c.case()
+        got = err.splitlines()
+        c.expect(not ok and got == expected, "error text:", got, "expected", expected)
+        c.expect(all(len(l) <= width for l in got), "error line longer than the message box:", got)
 
 # ******************************************************************************
 # ***   Optional: the real grblHAL parser   ************************************
