@@ -73,6 +73,9 @@ main()
     // Retract to initial position for Left thread
     if(thread_direction == 1) println("G1 Z", fp3(thread_depth), " F", feed);
 
+    // Wait because some version of grblHAL doesn't wait previous commands execution before restore state which can turn off spindle
+    println("G4 P0; Wait before M72");
+
     // Restore modal state. Spindle state is restored too, so stop it after that.
     println("M72; Restore modal state");
 
