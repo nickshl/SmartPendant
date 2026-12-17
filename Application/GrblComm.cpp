@@ -981,7 +981,7 @@ Result GrblComm::SetAxisPosition(uint8_t axis, int32_t position)
 
   if(axis < number_of_axis)
   {
-    // Reset axis possible only in Idle state
+    // Set axis position possible only in Idle state
     if(IsInControl() && (grbl_state == IDLE))
     {
       TaskQueueMsg msg;
@@ -1059,15 +1059,15 @@ Result GrblComm::MoveAxis(uint8_t axis, int32_t distance, uint32_t feed_x100, ui
 }
 
 // *****************************************************************************
-// ***   Public: ProbeAxisTowardWorkpiece   ************************************
+// ***   Public: MoveAxisInMachineCoodinates   *********************************
 // *****************************************************************************
-Result GrblComm::ProbeAxisTowardWorkpiece(uint8_t axis, int32_t position, uint32_t feed_x100, uint32_t &id, bool strict)
+Result GrblComm::MoveAxisInMachineCoodinates(uint8_t axis, int32_t position, uint32_t feed_x100, uint32_t &id)
 {
   Result result = Result::ERR_BAD_PARAMETER;
 
   if(axis < number_of_axis)
   {
-    // Reset axis possible only in Idle state
+    // Move possible only in Idle state
     if(IsInControl() && (grbl_state == IDLE))
     {
       TaskQueueMsg msg;
@@ -1075,29 +1075,24 @@ Result GrblComm::ProbeAxisTowardWorkpiece(uint8_t axis, int32_t position, uint32
       // Set ID for command
       msg.id = GetNextId();
 
-      // Buffers for distance and feed strings
+      // Buffers for position and feed strings
       char position_str[16u];
       char feed_str[16u];
-      // Convert distance & feed values to strings. Feed passed as value * 100
-      // to keep resolution for slow feeds in inches/min(imperial system).
+      // Convert position & feed values to strings
       ValueToString(position_str, NumberOf(position_str), position, GetReportUnitsScaler(axis));
       ValueToString(feed_str, NumberOf(feed_str), feed_x100, 100);
-      // Create Set Axis command. Strict uses .2 to produce alarm, non-strict uses .3 to avoid alarm.
-      if(strict)
+
+      // Create move command(zero feed mean rapid). G53 is non-modal and needs
+      // G0 or G1 on its line. G90 is required too: grblHAL ignores the distance
+      // mode for G53, but LinuxCNC refuses G53 in G91.
+      if(feed_x100)
       {
-        snprintf((char*)msg.cmd, NumberOf(msg.cmd), "G90%sG94G38.2%s%sF%s\r", GetMeasurementSystemGcode(), axis_str[axis], position_str, feed_str);
+        snprintf((char*)msg.cmd, NumberOf(msg.cmd), "G90%sG94G53G1%s%sF%s\r", GetMeasurementSystemGcode(), axis_str[axis], position_str, feed_str);
       }
       else
       {
-        snprintf((char*)msg.cmd, NumberOf(msg.cmd), "G90%sG94G38.3%s%sF%s\r", GetMeasurementSystemGcode(), axis_str[axis], position_str, feed_str);
+        snprintf((char*)msg.cmd, NumberOf(msg.cmd), "G90%sG53G0%s%s\r", GetMeasurementSystemGcode(), axis_str[axis], position_str);
       }
-
-      // Clear probe report flags before sending: the [PRB:...] report for
-      // this command sets them again, which lets the sequence verify the
-      // report actually arrived - a lost or garbled report otherwise leaves
-      // stale data from the previous probe in the position getters.
-      grbl_probe_data_received = false;
-      grbl_probe_success = false;
 
       // Send message
       result = SendTaskMessage(&msg);
@@ -1115,49 +1110,20 @@ Result GrblComm::ProbeAxisTowardWorkpiece(uint8_t axis, int32_t position, uint32
 }
 
 // *****************************************************************************
+// ***   Public: ProbeAxisTowardWorkpiece   ************************************
+// *****************************************************************************
+Result GrblComm::ProbeAxisTowardWorkpiece(uint8_t axis, int32_t position, uint32_t feed_x100, uint32_t &id, bool strict, bool is_absolute)
+{
+  // Strict uses .2 to produce alarm, non-strict uses .3 to avoid alarm
+  return ProbeAxis(axis, strict ? "G38.2" : "G38.3", position, feed_x100, id, is_absolute);
+}
+
+// *****************************************************************************
 // ***   Public: ProbeAxisAwayFromWorkpiece   **********************************
 // *****************************************************************************
-Result GrblComm::ProbeAxisAwayFromWorkpiece(uint8_t axis, int32_t position, uint32_t feed_x100, uint32_t &id)
+Result GrblComm::ProbeAxisAwayFromWorkpiece(uint8_t axis, int32_t position, uint32_t feed_x100, uint32_t &id, bool is_absolute)
 {
-  Result result = Result::ERR_BAD_PARAMETER;
-
-  if(axis < number_of_axis)
-  {
-    // Reset axis possible only in Idle state
-    if(IsInControl() && (grbl_state == IDLE))
-    {
-      TaskQueueMsg msg;
-
-      // Set ID for command
-      msg.id = GetNextId();
-
-      // Buffers for distance and feed strings
-      char position_str[16u];
-      char feed_str[16u];
-      // Convert distance & feed values to strings. Feed passed as value * 100
-      // to keep resolution for slow feeds in inches/min(imperial system).
-      ValueToString(position_str, NumberOf(position_str), position, GetReportUnitsScaler(axis));
-      ValueToString(feed_str, NumberOf(feed_str), feed_x100, 100);
-      // Create Set Axis command
-      snprintf((char*)msg.cmd, NumberOf(msg.cmd), "G90%sG94G38.4%s%sF%s\r", GetMeasurementSystemGcode(), axis_str[axis], position_str, feed_str);
-
-      // Clear probe report flags before sending - see ProbeAxisTowardWorkpiece()
-      grbl_probe_data_received = false;
-      grbl_probe_success = false;
-
-      // Send message
-      result = SendTaskMessage(&msg);
-      // Save ID
-      id = msg.id;
-    }
-    else
-    {
-      result = Result::ERR_CANNOT_EXECUTE;
-    }
-  }
-
-  // Return result
-  return result;
+  return ProbeAxis(axis, "G38.4", position, feed_x100, id, is_absolute);
 }
 
 // *****************************************************************************
@@ -1167,7 +1133,7 @@ Result GrblComm::SetToolLengthOffset(int32_t offset)
 {
   Result result = Result::ERR_BAD_PARAMETER;
 
-  // Reset axis possible only in Idle state
+  // Set tool length offset possible only in Idle state
   if(IsInControl() && (grbl_state == IDLE))
   {
     TaskQueueMsg msg;
@@ -1178,7 +1144,7 @@ Result GrblComm::SetToolLengthOffset(int32_t offset)
     char offset_str[16u];
     // Convert distance value to string
     ValueToString(offset_str, NumberOf(offset_str), offset, GetReportUnitsScaler());
-    // Create Set Axis command
+    // Create Set Tool Length Offset command
     snprintf((char*)msg.cmd, NumberOf(msg.cmd), "%sG43.1Z%s\r", GetMeasurementSystemGcode(), offset_str);
 
     // Send message
@@ -1200,13 +1166,13 @@ Result GrblComm::ClearToolLengthOffset()
 {
   Result result = Result::ERR_BAD_PARAMETER;
 
-  // Reset axis possible only in Idle state
+  // Clear tool length offset possible only in Idle state
   if(IsInControl() && (grbl_state == IDLE))
   {
     TaskQueueMsg msg;
     // Set ID for command
     msg.id = GetNextId();
-    // Create Set Axis command
+    // Create Clear Tool Length Offset command
     snprintf((char*)msg.cmd, NumberOf(msg.cmd), "G49\r");
     // Send message
     result = SendTaskMessage(&msg);
@@ -1359,7 +1325,7 @@ Result GrblComm::SetSpindleSpeed(int32_t speed, bool dir_ccw)
 {
   Result result = Result::ERR_BAD_PARAMETER;
 
-  // Reset axis possible only in Idle state
+  // Set spindle speed possible only in Idle state
   if(IsInControl() && (grbl_state == IDLE))
   {
     TaskQueueMsg msg;
@@ -1390,7 +1356,7 @@ Result GrblComm::SetSpindleDirection(bool dir_ccw)
 {
   Result result = Result::ERR_BAD_PARAMETER;
 
-  // Reset axis possible only in Idle state
+  // Set spindle direction possible only in Idle state
   if(IsInControl() && (grbl_state == IDLE))
   {
     // If spindle is running
@@ -1403,6 +1369,8 @@ Result GrblComm::SetSpindleDirection(bool dir_ccw)
     {
       // Otherwise update flag only
       spindle_ccw = dir_ccw;
+      // Good result
+      result = Result::RESULT_OK;
     }
   }
   else
@@ -1421,7 +1389,7 @@ Result GrblComm::StopSpindle()
 {
   Result result = Result::ERR_BAD_PARAMETER;
 
-  // Reset axis possible only in Idle state
+  // Stop spindle possible only in Idle state
   if(IsInControl() && (grbl_state == IDLE))
   {
     TaskQueueMsg msg;
@@ -1524,6 +1492,55 @@ char* GrblComm::ValueToStringWithUnits(char* buf, uint32_t buf_size, int32_t val
   }
 
   return buf;
+}
+
+// *****************************************************************************
+// ***   Private: ProbeAxis function   *****************************************
+// *****************************************************************************
+Result GrblComm::ProbeAxis(uint8_t axis, const char* probe_cmd, int32_t position, uint32_t feed_x100, uint32_t &id, bool is_absolute)
+{
+  Result result = Result::ERR_BAD_PARAMETER;
+
+  if(axis < number_of_axis)
+  {
+    // Probing possible only in Idle state
+    if(IsInControl() && (grbl_state == IDLE))
+    {
+      TaskQueueMsg msg;
+
+      // Set ID for command
+      msg.id = GetNextId();
+
+      // Buffers for position and feed strings
+      char position_str[16u];
+      char feed_str[16u];
+      // Convert position & feed values to strings. Feed passed as value * 100
+      // to keep resolution for slow feeds in inches/min(imperial system).
+      ValueToString(position_str, NumberOf(position_str), position, GetReportUnitsScaler(axis));
+      ValueToString(feed_str, NumberOf(feed_str), feed_x100, 100);
+      // Create probe command
+      snprintf((char*)msg.cmd, NumberOf(msg.cmd), "%s%sG94%s%s%sF%s\r", is_absolute ? "G90" : "G91", GetMeasurementSystemGcode(), probe_cmd, axis_str[axis], position_str, feed_str);
+
+      // Clear probe report flags before sending: the [PRB:...] report for
+      // this command sets them again, which lets the sequence verify the
+      // report actually arrived - a lost or garbled report otherwise leaves
+      // stale data from the previous probe in the position getters.
+      grbl_probe_data_received = false;
+      grbl_probe_success = false;
+
+      // Send message
+      result = SendTaskMessage(&msg);
+      // Save ID
+      id = msg.id;
+    }
+    else
+    {
+      result = Result::ERR_CANNOT_EXECUTE;
+    }
+  }
+
+  // Return result
+  return result;
 }
 
 // *****************************************************************************

@@ -381,6 +381,7 @@ Result GCodeGeneratorScr::ProcessMenuOkCallback(GCodeGeneratorScr* obj_ptr, void
           {
             // Check the program and find how much memory it needs
             int size = ths.interpreter.CalculateRequiredSize();
+            // Check if result is good
             bool compiled = (size != 0);
             // Allocate memory for the compiled program
             if(compiled) compiled = (ths.AllocateCodeBuffer((uint32_t)size) != nullptr);
@@ -417,7 +418,7 @@ Result GCodeGeneratorScr::ProcessMenuOkCallback(GCodeGeneratorScr* obj_ptr, void
               // No error from the interpreter: allocation failed
               if(ths.interpreter.GetErrorText() == nullptr)
               {
-                snprintf(ths.change_box_caption_str, NumberOf(change_box_caption_str), "Can't allocate buffer\nfor the script.\n");
+                snprintf(ths.change_box_caption_str, NumberOf(change_box_caption_str), "Can't allocate buffer\nfor the script.");
               }
               else
               {

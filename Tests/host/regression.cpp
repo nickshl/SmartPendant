@@ -485,6 +485,65 @@ void tool_table_tests() {
   std::cout << "Tool table tests passed\n";
 }
 
+// Probe sequences keep machine positions: moves go to them with G53, probes
+// as a distance(G91)
+void machine_move_tests() {
+  GrblComm comm;
+  FakeUart raw;
+  setup(comm, raw);
+  comm.number_of_axis = 4;
+  comm.rotary_axis_mask = 1u; // A is rotary
+  comm.measurement_system = GrblComm::MEASUREMENT_SYSTEM_METRIC;
+  auto parse = [&](const std::string& report) { raw.line(report + "\n"); comm.PollSerial(); };
+  auto sent = [&]() {
+    assert(!comm.messages.empty());
+    std::string cmd((const char*)comm.messages.back().data() + sizeof(uint32_t));
+    comm.messages.clear();
+    return cmd.substr(0, cmd.find('\0'));
+  };
+
+  // Probing: a work position(G90) or a distance(G91). G38.x can't be used
+  // with G53, probe sequences send a distance to a machine position.
+  uint32_t id = 0u;
+  parse("<Idle|MPos:10.000,20.000,-5.000,90.000|FS:0,0|WCO:1.500,-2.000,-30.250,45.000>");
+  assert(comm.GetState() == GrblComm::IDLE);
+  assert(comm.ProbeAxisTowardWorkpiece(GrblComm::AXIS_X, 5000, 10000u, id).IsGood() && sent() == "G90G21G94G38.2X5.000F100.00\r" && id != 0u);
+  assert(comm.ProbeAxisTowardWorkpiece(GrblComm::AXIS_X, -5000, 10000u, id, false).IsGood() && sent() == "G90G21G94G38.3X-5.000F100.00\r");
+  assert(comm.ProbeAxisAwayFromWorkpiece(GrblComm::AXIS_Z, 1000, 10000u, id).IsGood() && sent() == "G90G21G94G38.4Z1.000F100.00\r");
+  assert(comm.ProbeAxisTowardWorkpiece(GrblComm::AXIS_X, 2345, 10000u, id, true, false).IsGood() && sent() == "G91G21G94G38.2X2.345F100.00\r");
+  assert(comm.ProbeAxisTowardWorkpiece(GrblComm::AXIS_Z, -1000, 10000u, id, false, false).IsGood() && sent() == "G91G21G94G38.3Z-1.000F100.00\r");
+  assert(comm.ProbeAxisAwayFromWorkpiece(GrblComm::AXIS_X, -3000, 10000u, id, false).IsGood() && sent() == "G91G21G94G38.4X-3.000F100.00\r");
+  // Probe report flags are cleared for the new command
+  comm.grbl_probe_data_received = true;
+  comm.grbl_probe_success = true;
+  assert(comm.ProbeAxisAwayFromWorkpiece(GrblComm::AXIS_Y, 1000, 5000u, id, false).IsGood() && sent() == "G91G21G94G38.4Y1.000F50.00\r");
+  assert(!comm.IsProbeDataReceived() && !comm.IsProbeSucceed());
+  // Imperial
+  comm.measurement_system = GrblComm::MEASUREMENT_SYSTEM_IMPERIAL;
+  assert(comm.ProbeAxisTowardWorkpiece(GrblComm::AXIS_Y, -1000, 1000u, id, true, false).IsGood() && sent() == "G91G20G94G38.2Y-0.1000F10.00\r");
+  comm.measurement_system = GrblComm::MEASUREMENT_SYSTEM_METRIC;
+
+  // Moves: G90 on the line(LinuxCNC refuses G53 in G91), units, G53 with G0
+  // or G1 on the same line, G94 with feed
+  assert(comm.MoveAxisInMachineCoodinates(GrblComm::AXIS_X, 12345, 0u, id).IsGood() && sent() == "G90G21G53G0X12.345\r" && id != 0u);
+  assert(comm.MoveAxisInMachineCoodinates(GrblComm::AXIS_Z, -1000, 50000u, id).IsGood() && sent() == "G90G21G94G53G1Z-1.000F500.00\r");
+  // Rotary axis: degrees in both measurement systems
+  comm.measurement_system = GrblComm::MEASUREMENT_SYSTEM_IMPERIAL;
+  assert(comm.MoveAxisInMachineCoodinates(GrblComm::AXIS_A, 270000, 1080000u, id).IsGood() && sent() == "G90G20G94G53G1A270.000F10800.00\r");
+  assert(comm.MoveAxisInMachineCoodinates(GrblComm::AXIS_Y, -5000, 0u, id).IsGood() && sent() == "G90G20G53G0Y-0.5000\r");
+  // Command ID is tracked like any other move
+  uint32_t last = id;
+  assert(comm.MoveAxisInMachineCoodinates(GrblComm::AXIS_Y, 0, 0u, id).IsGood() && id != last);
+  comm.messages.clear();
+  // Bad axis, not Idle
+  assert(comm.MoveAxisInMachineCoodinates(GrblComm::AXIS_C, 0, 0u, id) == Result::ERR_BAD_PARAMETER && comm.messages.empty());
+  assert(comm.ProbeAxisTowardWorkpiece(GrblComm::AXIS_C, 0, 100u, id, true, false) == Result::ERR_BAD_PARAMETER && comm.messages.empty());
+  comm.grbl_state = GrblComm::RUN;
+  assert(comm.MoveAxisInMachineCoodinates(GrblComm::AXIS_X, 0, 0u, id) == Result::ERR_CANNOT_EXECUTE && comm.messages.empty());
+  assert(comm.ProbeAxisAwayFromWorkpiece(GrblComm::AXIS_X, 0, 100u, id, false) == Result::ERR_CANNOT_EXECUTE && comm.messages.empty());
+  std::cout << "Machine coordinate move tests passed\n";
+}
+
 void sender_tests() {
   for(auto status : {GrblComm::Status_OK, GrblComm::Status_Comm_Error,
                      GrblComm::Status_Next_Cmd_Executed, GrblComm::Status_Cmd_Not_Executed_Yet}) {
@@ -1975,4 +2034,4 @@ void decimal_tests() {
   std::cout << "Decimal32 parsing and fixed point tests passed\n";
 }
 
-int main() { comm_tests(); status_after_cmd_tests(); probe_tests(); status_fields_tests(); host_command_tests(); tool_table_tests(); decimal_tests(); sender_tests(); line_number_tests(); tool_change_tests(); interpreter_tests(); interpreter_fuzz(); }
+int main() { comm_tests(); status_after_cmd_tests(); probe_tests(); status_fields_tests(); host_command_tests(); tool_table_tests(); machine_move_tests(); decimal_tests(); sender_tests(); line_number_tests(); tool_change_tests(); interpreter_tests(); interpreter_fuzz(); }

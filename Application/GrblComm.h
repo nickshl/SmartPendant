@@ -998,14 +998,26 @@ class GrblComm : public AppTask
     Result MoveAxis(uint8_t axis, int32_t distance, uint32_t feed_x100, uint32_t &id, bool is_absolute = true);
 
     // *************************************************************************
+    // ***   Public: MoveAxisInMachineCoodinates   *****************************
+    // *************************************************************************
+    // * Moves axis to a machine position(G53): offsets(WCS, G92, tool length)
+    // * don't change the target. Zero feed - rapid(G0), otherwise G1. Regular
+    // * move, not jog: it has a command ID and a hold pauses it.
+    Result MoveAxisInMachineCoodinates(uint8_t axis, int32_t position, uint32_t feed_x100, uint32_t &id);
+
+    // *************************************************************************
     // ***   Public: ProbeAxisTowardWorkpiece   ********************************
     // *************************************************************************
-    Result ProbeAxisTowardWorkpiece(uint8_t axis, int32_t position, uint32_t feed_x100, uint32_t &id, bool strict = true);
+    // * Position is a work position(is_absolute, G90) or a distance from the
+    // * current position(G91). G38.x can't be used with G53: a distance is
+    // * how a probe reaches a machine position, offsets don't change it.
+    Result ProbeAxisTowardWorkpiece(uint8_t axis, int32_t position, uint32_t feed_x100, uint32_t &id, bool strict = true, bool is_absolute = true);
 
     // *************************************************************************
     // ***   Public: ProbeAxisAwayFromWorkpiece   ******************************
     // *************************************************************************
-    Result ProbeAxisAwayFromWorkpiece(uint8_t axis, int32_t position, uint32_t feed_x100, uint32_t &id);
+    // * Position - see ProbeAxisTowardWorkpiece()
+    Result ProbeAxisAwayFromWorkpiece(uint8_t axis, int32_t position, uint32_t feed_x100, uint32_t &id, bool is_absolute = true);
 
     // *************************************************************************
     // ***   Public: SetToolLengthOffset   *************************************
@@ -1321,6 +1333,13 @@ class GrblComm : public AppTask
     // ***   Private: GetMeasurementSystemGcode function   *********************
     // *************************************************************************
     const char* GetMeasurementSystemGcode() {return (IsMetric() ? "G21" : "G20");}
+
+    // *************************************************************************
+    // ***   Private: ProbeAxis function   *************************************
+    // *************************************************************************
+    // * Builds and sends a probe line: probe_cmd("G38.2".."G38.4") to a work
+    // * position(G90) or a distance(G91)
+    Result ProbeAxis(uint8_t axis, const char* probe_cmd, int32_t position, uint32_t feed_x100, uint32_t &id, bool is_absolute);
 
     // *************************************************************************
     // ***   Private: ParseState function   ************************************

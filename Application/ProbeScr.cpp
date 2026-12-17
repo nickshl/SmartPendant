@@ -913,7 +913,7 @@ Result CenterFinderTab::ProbeInsideLineSequence(probe_line_state_t& state, uint8
     // Absolute mode necessary for probing, otherwise probe can be screwed up
     grbl_comm.SetAbsoluteMode();
     // Get current axis position to return probe back after probing
-    safe_pos = grbl_comm.GetAxisPosition(axis);
+    safe_pos = grbl_comm.GetAxisMachinePosition(axis);
     // Try to probe axis +/- 1 meter at search feed
     result = grbl_comm.ProbeAxisTowardWorkpiece(axis, grbl_comm.GetAxisPosition(axis) + (grbl_comm.ConvertMetricToUnits(1000000) * dir), grbl_comm.ConvertMetricFeedToUnitsX100(NVM::GetInstance().GetValue(NVM::PROBE_SEARCH_FEED)), cmd_id);
     // Set next state
@@ -932,9 +932,9 @@ Result CenterFinderTab::ProbeInsideLineSequence(probe_line_state_t& state, uint8
     else
     {
       // Get probe axis position
-      measured_pos = grbl_comm.GetProbePosition(axis);
+      measured_pos = grbl_comm.GetProbeMachinePosition(axis);
       // Move away from workpiece at search feed
-      result = grbl_comm.ProbeAxisAwayFromWorkpiece(axis, safe_pos, grbl_comm.ConvertMetricFeedToUnitsX100(NVM::GetInstance().GetValue(NVM::PROBE_SEARCH_FEED)), cmd_id);
+      result = grbl_comm.ProbeAxisAwayFromWorkpiece(axis, safe_pos - grbl_comm.GetAxisMachinePosition(axis), grbl_comm.ConvertMetricFeedToUnitsX100(NVM::GetInstance().GetValue(NVM::PROBE_SEARCH_FEED)), cmd_id, false);
       // Set next state
       state = PROBE_LINE_FAST_RETURN;
     }
@@ -942,7 +942,7 @@ Result CenterFinderTab::ProbeInsideLineSequence(probe_line_state_t& state, uint8
   else if(state == PROBE_LINE_FAST_RETURN)
   {
     // Try to probe axis at measured position +/- 1 mm at lock feed
-    result = grbl_comm.ProbeAxisTowardWorkpiece(axis, measured_pos + (grbl_comm.ConvertMetricToUnits(1000) * dir), grbl_comm.ConvertMetricFeedToUnitsX100(NVM::GetInstance().GetValue(NVM::PROBE_LOCK_FEED)), cmd_id);
+    result = grbl_comm.ProbeAxisTowardWorkpiece(axis, measured_pos + (grbl_comm.ConvertMetricToUnits(1000) * dir) - grbl_comm.GetAxisMachinePosition(axis), grbl_comm.ConvertMetricFeedToUnitsX100(NVM::GetInstance().GetValue(NVM::PROBE_LOCK_FEED)), cmd_id, true, false);
     // Set next state
     state = PROBE_LINE_SLOW;
   }
@@ -956,7 +956,7 @@ Result CenterFinderTab::ProbeInsideLineSequence(probe_line_state_t& state, uint8
     else
     {
       // Get probe axis position
-      measured_pos = grbl_comm.GetProbePosition(axis);
+      measured_pos = grbl_comm.GetProbeMachinePosition(axis);
       // Set result ready state
       state = PROBE_LINE_RESULT_READY;
     }
@@ -964,7 +964,7 @@ Result CenterFinderTab::ProbeInsideLineSequence(probe_line_state_t& state, uint8
   else if(state == PROBE_LINE_RESULT_READY)
   {
     // Rapid move axis to the point before probing
-    result = grbl_comm.MoveAxis(axis, safe_pos, 0u, cmd_id);
+    result = grbl_comm.MoveAxisInMachineCoodinates(axis, safe_pos, 0u, cmd_id);
     // Return after axis probing
     state = PROBE_LINE_SLOW_RETURN;
   }
@@ -997,12 +997,12 @@ Result CenterFinderTab::ProbeOutsideLineSequence(probe_line_state_t& state, uint
     // Absolute mode necessary for probing, otherwise probe can be screwed up
     grbl_comm.SetAbsoluteMode();
     // Get current axis positions to return probe back after probing
-    safe_pos = grbl_comm.GetAxisPosition(axis);
-    z_safe_pos = grbl_comm.GetAxisPosition(GrblComm::AXIS_Z);
+    safe_pos = grbl_comm.GetAxisMachinePosition(axis);
+    z_safe_pos = grbl_comm.GetAxisMachinePosition(GrblComm::AXIS_Z);
     // Clear error flag
     line_error = false;
     // Rapid move axis to the dive point
-    result = grbl_comm.MoveAxis(axis, safe_pos + len * dir, 0u, cmd_id);
+    result = grbl_comm.MoveAxisInMachineCoodinates(axis, safe_pos + len * dir, 0u, cmd_id);
     // Set next state
     state = PROBE_LINE_MOVE;
   }
@@ -1012,7 +1012,7 @@ Result CenterFinderTab::ProbeOutsideLineSequence(probe_line_state_t& state, uint
   else if(state == PROBE_LINE_MOVE)
   {
     // Dive before probing. We use probing command to avoid probe damage if distance is incorrect.
-    result = grbl_comm.ProbeAxisTowardWorkpiece(GrblComm::AXIS_Z, z_safe_pos - dive, grbl_comm.ConvertMetricFeedToUnitsX100(NVM::GetInstance().GetValue(NVM::PROBE_SEARCH_FEED)), cmd_id, false);
+    result = grbl_comm.ProbeAxisTowardWorkpiece(GrblComm::AXIS_Z, z_safe_pos - dive - grbl_comm.GetAxisMachinePosition(GrblComm::AXIS_Z), grbl_comm.ConvertMetricFeedToUnitsX100(NVM::GetInstance().GetValue(NVM::PROBE_SEARCH_FEED)), cmd_id, false, false);
     // Set next state
     state = PROBE_LINE_DIVE;
   }
@@ -1026,13 +1026,13 @@ Result CenterFinderTab::ProbeOutsideLineSequence(probe_line_state_t& state, uint
     // actual position can be slightly different that requested one and strict
     // check will fail. To mitigate that, position tolerance can be set in
     // settings.
-    if( (abs(grbl_comm.GetAxisPosition(GrblComm::AXIS_Z) - (z_safe_pos - dive)) > grbl_comm.ConvertMetricToUnits(NVM::GetInstance().GetValue(NVM::PROBE_POS_DEVIATION))) ||
+    if( (abs(grbl_comm.GetAxisMachinePosition(GrblComm::AXIS_Z) - (z_safe_pos - dive)) > grbl_comm.ConvertMetricToUnits(NVM::GetInstance().GetValue(NVM::PROBE_POS_DEVIATION))) ||
         (grbl_comm.IsProbeTriggered() == true) )
     {
       // Set error flag - we need report it at the end of the sequence
       line_error = true;
       // Error - probe isn't reached requested depth. Lift the probe and return.
-      result = grbl_comm.MoveAxis(GrblComm::AXIS_Z, z_safe_pos, 0u, cmd_id);
+      result = grbl_comm.MoveAxisInMachineCoodinates(GrblComm::AXIS_Z, z_safe_pos, 0u, cmd_id);
       // Skip probing sequence
       state = PROBE_LINE_ASCEND;
     }
@@ -1060,9 +1060,9 @@ Result CenterFinderTab::ProbeOutsideLineSequence(probe_line_state_t& state, uint
     else
     {
       // Get probe axis position
-      measured_pos = grbl_comm.GetProbePosition(axis);
+      measured_pos = grbl_comm.GetProbeMachinePosition(axis);
       // Move away from workpiece at search feed
-      result = grbl_comm.ProbeAxisAwayFromWorkpiece(axis, safe_pos + len * dir, grbl_comm.ConvertMetricFeedToUnitsX100(NVM::GetInstance().GetValue(NVM::PROBE_SEARCH_FEED)), cmd_id);
+      result = grbl_comm.ProbeAxisAwayFromWorkpiece(axis, safe_pos + len * dir - grbl_comm.GetAxisMachinePosition(axis), grbl_comm.ConvertMetricFeedToUnitsX100(NVM::GetInstance().GetValue(NVM::PROBE_SEARCH_FEED)), cmd_id, false);
       // Set next state
       state = PROBE_LINE_FAST_RETURN;
     }
@@ -1073,7 +1073,7 @@ Result CenterFinderTab::ProbeOutsideLineSequence(probe_line_state_t& state, uint
   else if(state == PROBE_LINE_FAST_RETURN)
   {
     // Try to probe axis at measured position +/- 1 mm at lock feed
-    result = grbl_comm.ProbeAxisTowardWorkpiece(axis, measured_pos + (grbl_comm.ConvertMetricToUnits(1000) * (-dir)), grbl_comm.ConvertMetricFeedToUnitsX100(NVM::GetInstance().GetValue(NVM::PROBE_LOCK_FEED)), cmd_id);
+    result = grbl_comm.ProbeAxisTowardWorkpiece(axis, measured_pos + (grbl_comm.ConvertMetricToUnits(1000) * (-dir)) - grbl_comm.GetAxisMachinePosition(axis), grbl_comm.ConvertMetricFeedToUnitsX100(NVM::GetInstance().GetValue(NVM::PROBE_LOCK_FEED)), cmd_id, true, false);
     // Set next state
     state = PROBE_LINE_SLOW;
   }
@@ -1090,7 +1090,7 @@ Result CenterFinderTab::ProbeOutsideLineSequence(probe_line_state_t& state, uint
     else
     {
       // Get probe axis position
-      measured_pos = grbl_comm.GetProbePosition(axis);
+      measured_pos = grbl_comm.GetProbeMachinePosition(axis);
       // Set result ready state
       state = PROBE_LINE_RESULT_READY;
     }
@@ -1101,7 +1101,7 @@ Result CenterFinderTab::ProbeOutsideLineSequence(probe_line_state_t& state, uint
   else if(state == PROBE_LINE_RESULT_READY)
   {
     // Rapid move axis to the point before probing
-    result = grbl_comm.MoveAxis(axis, safe_pos + len * dir, 0u, cmd_id);
+    result = grbl_comm.MoveAxisInMachineCoodinates(axis, safe_pos + len * dir, 0u, cmd_id);
     // Return after axis probing
     state = PROBE_LINE_SLOW_RETURN;
   }
@@ -1111,7 +1111,7 @@ Result CenterFinderTab::ProbeOutsideLineSequence(probe_line_state_t& state, uint
   else if(state == PROBE_LINE_SLOW_RETURN)
   {
     // Rapid ascend Z axis
-    result = grbl_comm.MoveAxis(GrblComm::AXIS_Z, z_safe_pos, 0u, cmd_id);
+    result = grbl_comm.MoveAxisInMachineCoodinates(GrblComm::AXIS_Z, z_safe_pos, 0u, cmd_id);
     // Current state
     state = PROBE_LINE_ASCEND;
   }
@@ -1124,10 +1124,10 @@ Result CenterFinderTab::ProbeOutsideLineSequence(probe_line_state_t& state, uint
     // tolerance. If machine not precise enough, actual position can be slightly
     // different that requested one and strict check will fail. To mitigate that,
     // position tolerance can be set in settings.
-    if(abs(z_safe_pos - grbl_comm.GetAxisPosition(GrblComm::AXIS_Z)) <= grbl_comm.ConvertMetricToUnits(NVM::GetInstance().GetValue(NVM::PROBE_POS_DEVIATION)))
+    if(abs(z_safe_pos - grbl_comm.GetAxisMachinePosition(GrblComm::AXIS_Z)) <= grbl_comm.ConvertMetricToUnits(NVM::GetInstance().GetValue(NVM::PROBE_POS_DEVIATION)))
     {
       // Rapid move axis to the point before probing
-      result = grbl_comm.MoveAxis(axis, safe_pos, 0u, cmd_id);
+      result = grbl_comm.MoveAxisInMachineCoodinates(axis, safe_pos, 0u, cmd_id);
     }
     else
     {
@@ -1358,7 +1358,7 @@ Result EdgeFinderTab::TimerExpired(uint32_t interval)
         // Absolute mode necessary for probing, otherwise probe can be screwed up
         grbl_comm.SetAbsoluteMode();
         // Get current axis position to return probe back after probing
-        safe_pos = grbl_comm.GetAxisPosition(axis);
+        safe_pos = grbl_comm.GetAxisMachinePosition(axis);
         // Try to probe axis +/- 1 meter at search feed
         result = grbl_comm.ProbeAxisTowardWorkpiece(axis, grbl_comm.GetAxisPosition(axis) + (grbl_comm.ConvertMetricToUnits(1000000) * dir), grbl_comm.ConvertMetricFeedToUnitsX100(NVM::GetInstance().GetValue(NVM::PROBE_SEARCH_FEED)), cmd_id);
         // Set next state
@@ -1378,9 +1378,9 @@ Result EdgeFinderTab::TimerExpired(uint32_t interval)
         else
         {
           // Get probe axis position
-          measured_pos = grbl_comm.GetProbePosition(axis);
+          measured_pos = grbl_comm.GetProbeMachinePosition(axis);
           // Move away from workpiece at search feed
-          result = grbl_comm.ProbeAxisAwayFromWorkpiece(axis, safe_pos, grbl_comm.ConvertMetricFeedToUnitsX100(NVM::GetInstance().GetValue(NVM::PROBE_SEARCH_FEED)), cmd_id);
+          result = grbl_comm.ProbeAxisAwayFromWorkpiece(axis, safe_pos - grbl_comm.GetAxisMachinePosition(axis), grbl_comm.ConvertMetricFeedToUnitsX100(NVM::GetInstance().GetValue(NVM::PROBE_SEARCH_FEED)), cmd_id, false);
           // Set next state
           state = PROBE_FAST_RETURN;
         }
@@ -1388,7 +1388,7 @@ Result EdgeFinderTab::TimerExpired(uint32_t interval)
       else if(state == PROBE_FAST_RETURN)
       {
         // Try to probe axis at measured position +/- 1 mm at lock feed
-        result = grbl_comm.ProbeAxisTowardWorkpiece(axis, measured_pos + (grbl_comm.ConvertMetricToUnits(1000) * dir), grbl_comm.ConvertMetricFeedToUnitsX100(NVM::GetInstance().GetValue(NVM::PROBE_LOCK_FEED)), cmd_id);
+        result = grbl_comm.ProbeAxisTowardWorkpiece(axis, measured_pos + (grbl_comm.ConvertMetricToUnits(1000) * dir) - grbl_comm.GetAxisMachinePosition(axis), grbl_comm.ConvertMetricFeedToUnitsX100(NVM::GetInstance().GetValue(NVM::PROBE_LOCK_FEED)), cmd_id, true, false);
         // Set next state
         state = PROBE_SLOW;
       }
@@ -1402,7 +1402,7 @@ Result EdgeFinderTab::TimerExpired(uint32_t interval)
         else
         {
           // Get probe axis position
-          measured_pos = grbl_comm.GetProbePosition(axis);
+          measured_pos = grbl_comm.GetProbeMachinePosition(axis);
           // Save position for first iteration
           if(iteration == PROBE_ITERATION_SECOND)
           {
@@ -1413,7 +1413,7 @@ Result EdgeFinderTab::TimerExpired(uint32_t interval)
             first_iteration_measured_pos = measured_pos;
           }
           // Move away from workpiece at search feed
-          result = grbl_comm.ProbeAxisAwayFromWorkpiece(axis, safe_pos, grbl_comm.ConvertMetricFeedToUnitsX100(NVM::GetInstance().GetValue(NVM::PROBE_SEARCH_FEED)), cmd_id);
+          result = grbl_comm.ProbeAxisAwayFromWorkpiece(axis, safe_pos - grbl_comm.GetAxisMachinePosition(axis), grbl_comm.ConvertMetricFeedToUnitsX100(NVM::GetInstance().GetValue(NVM::PROBE_SEARCH_FEED)), cmd_id, false);
           // Return after axis probing
           state = PROBE_SLOW_RETURN;
         }
@@ -1430,14 +1430,14 @@ Result EdgeFinderTab::TimerExpired(uint32_t interval)
           if(axis == GrblComm::AXIS_Z)
           {
             // Rapid ascend Z axis
-            result = grbl_comm.MoveAxis(GrblComm::AXIS_Z, measured_pos + dw_clearance.GetNumber(), 0u, cmd_id);
+            result = grbl_comm.MoveAxisInMachineCoodinates(GrblComm::AXIS_Z, measured_pos + dw_clearance.GetNumber(), 0u, cmd_id);
             // Skip next step
             state = PROBE_RETURN;
           }
           else
           {
             // Rapid ascend Z axis
-            result = grbl_comm.MoveAxis(GrblComm::AXIS_Z, grbl_comm.GetAxisPosition(GrblComm::AXIS_Z) + dw_clearance.GetNumber(), 0u, cmd_id);
+            result = grbl_comm.MoveAxisInMachineCoodinates(GrblComm::AXIS_Z, grbl_comm.GetAxisMachinePosition(GrblComm::AXIS_Z) + dw_clearance.GetNumber(), 0u, cmd_id);
             // Current state
             state = PROBE_ASCEND;
           }
@@ -1445,7 +1445,7 @@ Result EdgeFinderTab::TimerExpired(uint32_t interval)
         else if(precise_btn.GetPressed() && (iteration == PROBE_ITERATION_FIRST))
         {
           // Move probe away work piece to give more space to rotate the probe
-          result = grbl_comm.ProbeAxisTowardWorkpiece(axis, grbl_comm.GetAxisPosition(axis) - (dw_tip_diameter.GetNumber() / 2 * dir), grbl_comm.ConvertMetricFeedToUnitsX100(NVM::GetInstance().GetValue(NVM::PROBE_SEARCH_FEED)), cmd_id, false);
+          result = grbl_comm.ProbeAxisTowardWorkpiece(axis, -(dw_tip_diameter.GetNumber() / 2 * dir), grbl_comm.ConvertMetricFeedToUnitsX100(NVM::GetInstance().GetValue(NVM::PROBE_SEARCH_FEED)), cmd_id, false, false);
           // Turn probe automatically after move away is done
           if(ProbeScr::GetInstance().IsAutoTurn())
           {
@@ -1482,7 +1482,7 @@ Result EdgeFinderTab::TimerExpired(uint32_t interval)
         // Use probe command to move axis over the edge. Strict flag set to false
         // because we don't expect probe to be triggered, we using it as safety
         // to prevent probe damage in case clearance not big enough.
-        result = grbl_comm.ProbeAxisTowardWorkpiece(axis, measured_pos + (dw_tip_diameter.GetNumber() / 2 * dir), grbl_comm.ConvertMetricFeedToUnitsX100(NVM::GetInstance().GetValue(NVM::PROBE_SEARCH_FEED)), cmd_id, false);
+        result = grbl_comm.ProbeAxisTowardWorkpiece(axis, measured_pos + (dw_tip_diameter.GetNumber() / 2 * dir) - grbl_comm.GetAxisMachinePosition(axis), grbl_comm.ConvertMetricFeedToUnitsX100(NVM::GetInstance().GetValue(NVM::PROBE_SEARCH_FEED)), cmd_id, false, false);
         // Probe max state - done sequence
         state = PROBE_RETURN;
       }

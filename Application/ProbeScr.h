@@ -228,7 +228,10 @@ class CenterFinderTab : public IScreen
     // Iteration
     probe_iteration_t iteration = PROBE_ITERATION_CNT;
 
-    // X & Y positions
+    // X & Y positions. All positions a sequence keeps are machine coordinates:
+    // offsets can change between steps(GUI touch-off, G92, WCS, tool length).
+    // Moves to them use G53; probing can't, it goes to them as a distance from
+    // the current machine position(G91).
     int32_t x_min_pos = 0;
     int32_t y_min_pos = 0;
     int32_t x_max_pos = 0;
@@ -394,7 +397,8 @@ class EdgeFinderTab : public IScreen
     uint8_t axis = GrblComm::AXIS_CNT;
     // Current probing direction(+1/-1)
     int8_t dir = 0;
-    // Measured position
+    // Measured position. Positions below are machine coordinates, see the
+    // Center finder tab.
     int32_t measured_pos = 0;
     // Measured position during first iteration
     int32_t first_iteration_measured_pos = 0;
