@@ -233,11 +233,20 @@ Result Application::TimerExpired(uint32_t missed_cnt)
     // delivers events only to the first matching handler, so a message box
     // shown before Show() would leave the screen's encoder/buttons handlers
     // on top of the modal and input would reach the screen underneath it.
+    // Without work offset(WCO) machine or work positions are unknown, so the
+    // pendant can't be used: the message has no buttons and stays until the
+    // restart, which reads the controller settings again.
     if(!grbl_comm.IsWorkOffsetReportEnabled())
     {
+      // Set message box text
+      msg_box.Setup("WORK OFFSET", "Controller doesn't report work\noffset. Enable it in the\ncontroller settings:\n\nGeneral->Status report options\n[v] Work coordinate offset\n\nand restart the system.");
+      // No buttons: message can't be closed
+      msg_box.SetLeftButton("");
+      msg_box.SetRightButton("");
       // Show message box
-      msg_box.Setup("WORK OFFSET", "Controller doesn't report work\noffset. Please enable it in\nthe controller settings:\n\nGeneral->Status report options\n[v] Work coordinate offset");
       msg_box.Show(10000u);
+      // Screen can't be changed
+      DisableScreenChange();
     }
   }
 

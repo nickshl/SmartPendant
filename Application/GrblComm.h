@@ -197,13 +197,23 @@ class GrblComm : public AppTask
       Alarm_SelftestFailed = 16,                  //!< 16
       Alarm_MotorFault = 17,                      //!< 17
       Alarm_HomingFail = 18,                      //!< 18
-      Alarm_Code_Cnt
+      Alarm_ModbusException = 19,                 //!< 19
+      Alarm_ExpanderException = 20,               //!< 20
+      Alarm_NVS_Failed = 21,                      //!< 21
+      Alarm_BufferOverflow = 22,                  //!< 22
+      Alarm_Code_Cnt,
+      // For internal use only: alarm without code or with a code that isn't
+      // known. Outside of the controller codes(grblHAL uses 1-255 range, but
+      // codes are assigned from 1 up).
+      Alarm_Unknown = 0xFFu
     } alarm_code_t;
 
     // *************************************************************************
     // ***   Error Codes Enum   ************************************************
     // *************************************************************************
-    typedef enum : uint8_t
+    // grblHAL codes are 8 bit(0-255). Pendant's internal codes are from
+    // 0x100: they can never collide with a controller code.
+    typedef enum : uint16_t
     {
       Status_OK = 0,
       Status_ExpectedCommandLetter = 1,
@@ -263,13 +273,17 @@ class GrblComm : public AppTask
       Status_GcodeInvalidRetractPosition = 54,
       Status_IllegalHomingConfiguration = 55,
       Status_GCodeCoordSystemLocked = 56,
+      Status_UnexpectedDemarcation = 57,
+      Status_AuxiliaryPortUnavailable = 58,
 
       // Some error codes as defined in bdring's ESP32 port
       Status_SDMountError = 60,
-      Status_SDReadError = 61,
-      Status_SDFailedOpenDir = 62,
-      Status_SDDirNotFound = 63,
-      Status_SDFileEmpty = 64,
+      Status_FileReadError = 61,
+      Status_FsFailedOpenDir = 62,
+      Status_FSDirNotFound = 63,
+      Status_SDNotMounted = 64,
+      Status_FsNotMounted = 65,
+      Status_FsReadOnly = 66,
 
       Status_BTInitError = 70,
 
@@ -289,6 +303,19 @@ class GrblComm : public AppTask
       Status_FlowControlSyntaxError = 81,
       Status_FlowControlStackOverflow = 82,
       Status_FlowControlOutOfMemory = 83,
+      Status_FileOpenFailed = 84,
+      Status_FsFormatFailed = 85,
+      Status_AuxiliaryPortUnusable = 86,
+      Status_ToolInSPindle = 87,
+      Status_NoToolInSPindle = 88,
+      Status_FileDeleteFailed = 89,
+      Status_GcodeCutterCompActive = 90,
+      Status_CutterCompConflict = 91,
+      Status_CutterCompInvalid = 92,
+      Status_GCodeBadComment = 93,
+      Status_Code_Cnt,             // Number of codes in grbl_status_str
+
+      Status_UserException = 253,
 
       // ***   For internal use only   *****************************************
       // The requested command was superseded by a later one, so its own outcome
@@ -299,11 +326,10 @@ class GrblComm : public AppTask
       // IsStatusReceivedAfterCmd(), which asks a different question - did a
       // status report arrive after the command was sent - and never reports
       // success of the command itself. See abort_id there.
-      Status_Next_Cmd_Executed,
+      Status_Next_Cmd_Executed = 0x100u,
       Status_Cmd_Not_Executed_Yet, // Requested command isn't send to controller yet
       Status_Comm_Error,           // We lost control or controller isn't responded in time to status request
-      Status_Unhandled,
-      Status_Status_Cnt
+      Status_Unhandled             // Controller sent a code that isn't valid
     } status_t;
 
     // *************************************************************************
@@ -407,6 +433,13 @@ class GrblComm : public AppTask
     // ***   Public: GetState function   ***************************************
     // *************************************************************************
     inline state_t GetState() {return grbl_state;}
+
+    // *************************************************************************
+    // ***   Public: GetAlarm function   ***************************************
+    // *************************************************************************
+    // * Alarm code(alarm_code_t): Alarm_None without alarm, Alarm_Unknown if
+    // * alarm has no code or the code isn't known
+    inline uint8_t GetAlarm() {return grbl_alarm;}
 
     // *************************************************************************
     // ***   Public: GetPinsStr function   *************************************
@@ -691,12 +724,6 @@ class GrblComm : public AppTask
     // * doesn't matter: tool length offset(G43) never uses it, only cutter
     // * compensation(G41/G42) does.
     inline bool IsToolUsable(uint32_t tool) {return IsToolInTable(tool) && (tool_usable_mask & (1u << (tool - 1u)));}
-
-    // *************************************************************************
-    // ***   Public: IsToolOffsetValid function   ******************************
-    // *************************************************************************
-    // * Tool is usable and its Z offset is set(not zero)
-    inline bool IsToolOffsetValid(uint32_t tool) {return IsToolUsable(tool) && (tool_table_z[tool - 1u] != Decimal32());}
 
     // *************************************************************************
     // ***   Public: GetToolOffset function   **********************************
@@ -1046,8 +1073,8 @@ class GrblComm : public AppTask
     // *************************************************************************
     // ***   Public: ChangeTool   **********************************************
     // *************************************************************************
-    // * T<tool> M6(ATC) or M61 Q<tool>, with G43 H<tool> or G49 if offset isn't set
-    // * Tool 0 is no tool
+    // * T<tool> M6(ATC) or M61 Q<tool>, with G43 H<tool>(also zero offset).
+    // * Tool 0 is no tool, with G49. Tool that isn't usable is refused.
     Result ChangeTool(uint32_t tool, uint32_t &id);
 
     // *************************************************************************
@@ -1281,25 +1308,30 @@ class GrblComm : public AppTask
     // Axis definition. This array must match the Axis_t enum plus one for unknown axis
     char axis_str[AXIS_CNT + 1u][2u] = {"X", "Y", "Z", "A", "B", "C", "*"};
 
+    // Name tables are static constexpr: in flash, not in the object(RAM)
+
     // This array must match the grbl_state_t enum!
-    const char* const grbl_state_str[STATE_CNT] =
+    static constexpr const char* grbl_state_str[STATE_CNT] =
     {"-----", "Idle", "Run", "Jog", "Hold", "Alarm", "Check", "Door", "Tool", "Home", "Sleep"};
 
     // *************************************************************************
     // ***   Alarm executor codes. Zero is reserved.   *************************
     // *************************************************************************
     // This array must match the alarm_code_t enum!
-    const char* const grbl_alarm_str[Alarm_Code_Cnt + 1u] =
+    static constexpr const char* grbl_alarm_str[Alarm_Code_Cnt + 1u] =
     {
       "None", "Hard Limit", "Soft Limit", "Abort Cycle", "Probe Fail Initial",
       "Probe Fail Contact", "Homing Fail Reset", "Homing Fail Door", "Fail Pulloff",
       "Homing Fail Approach", "EStop", "Homing Required", "Limits Engaged",
       "Probe Protect", "Spindle", "Homing Fail Auto Squaring Approach",
-      "Selftest Failed", "Motor Fault", "Homing Fail", "AlarmCodeCnt"
+      "Selftest Failed", "Motor Fault", "Homing Fail", "Modbus Exception",
+      "Expander Exception", "NVS Failed", "Buffer Overflow", "AlarmCodeCnt"
     };
 
-    // This array must match the status_t enum!
-    const char* const grbl_status_str[Status_Status_Cnt + 1u] =
+    // This array must match the status_t enum codes 0 - Status_Code_Cnt - 1!
+    // Codes that grblHAL doesn't use are empty. Other codes are named by
+    // GetStatusName().
+    static constexpr const char* grbl_status_str[Status_Code_Cnt] =
     {
      "OK", "Expected Command Letter", "Bad Number Format", "Invalid Statement", "Negative Value",
      "Homing Disabled", "Setting Step Pulse Min", "Setting Read Fail", "Idle Error", "System G Clock",
@@ -1316,16 +1348,19 @@ class GrblComm : public AppTask
      "Gcode RPM Out Of Range", "Limits Engaged", "Homing Required", "GCode Tool Error",
      "Value Word Conflict", "Self Test Failed", "EStop", "Motor Fault", "Setting Value Out Of Range",
      "Setting Disabled", "Gcode Invalid Retract Position", "Illegal Homing Configuration",
-     "GCode Coord System Locked",
-     "", "", "", // Gap fillers between 56 and 60
-     "SD Mount Error", "SD Read Error", "SD Failed Open Dir", "SD Dir NotFound", "SD File Empty",
-     "", "", "", "", "", // Gap fillers between 64 and 70
+     "GCode Coord System Locked", "Unexpected Demarcation", "Auxiliary Port Unavailable",
+     "", // 59 isn't used
+     "SD Mount Error", "File Read Error", "Fs Failed Open Dir", "Fs Dir Not Found", "SD Not Mounted",
+     "Fs Not Mounted", "Fs Read Only",
+     "", "", "", // 67 - 69 aren't used
      "BT Init Error", "Expression Uknown Op", "Expression Divide By Zero",
      "Expression Argument Out Of Range", "Expression Invalid Argument",
      "Expression Syntax Error", "Expression Invalid Result", "Authentication Required",
      "Access Denied", "Not Allowed Critical Event", "Flow Control Not Executing Macro",
      "Flow Control Syntax Error", "Flow Control Stack Overflow", "Flow Control Out Of Memory",
-     "Next Cmd Executed", "Cmd Not Executed Yet", "Comm Error", "Unhandled", "StatusCnt"
+     "File Open Failed", "Fs Format Failed", "Auxiliary Port Unusable", "Tool In Spindle",
+     "No Tool In Spindle", "File Delete Failed", "Gcode Cutter Comp Active",
+     "Cutter Comp Conflict", "Cutter Comp Invalid", "GCode Bad Comment"
     };
 
 
@@ -1333,6 +1368,12 @@ class GrblComm : public AppTask
     // ***   Private: GetMeasurementSystemGcode function   *********************
     // *************************************************************************
     const char* GetMeasurementSystemGcode() {return (IsMetric() ? "G21" : "G20");}
+
+    // *************************************************************************
+    // ***   Private: ToAlarmCode function   ***********************************
+    // *************************************************************************
+    // * Known controller alarm code as is, anything else - Alarm_Unknown
+    static uint8_t ToAlarmCode(uint32_t code) {return ((code > Alarm_None) && (code < Alarm_Code_Cnt)) ? code : Alarm_Unknown;}
 
     // *************************************************************************
     // ***   Private: ProbeAxis function   *************************************

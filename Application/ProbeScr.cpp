@@ -1873,13 +1873,15 @@ Result ToolOffsetTab::TimerExpired(uint32_t interval)
 {
   Result result = Result::RESULT_OK;
 
-  // Switch between tool table and direct offset if it changed
-  UpdateMode(false);
+  // Switch between tool table and direct offset if it changed. Not while
+  // measuring: the result is written as the measurement was started, to the
+  // tool selected then. Table can arrive later, the first $# answer brings it.
+  if(state == PROBE_CNT) UpdateMode(false);
 
   if(table_mode)
   {
-    // Number of tools can decrease
-    if(tool > grbl_comm.GetToolTableCount()) tool = grbl_comm.GetToolTableCount();
+    // Number of tools can decrease. Not while measuring - see above.
+    if((state == PROBE_CNT) && (tool > grbl_comm.GetToolTableCount())) tool = grbl_comm.GetToolTableCount();
     // Offset and diameter of the selected tool from the tool table
     dw_tool.SetNumber(grbl_comm.GetToolOffset(tool));
     dw_diameter.SetNumber(GetToolDiameter(tool));
@@ -1892,11 +1894,19 @@ Result ToolOffsetTab::TimerExpired(uint32_t interval)
     dw_tool.SetNumber(grbl_comm.GetToolLengthOffset());
   }
 
-  // Base position is measured in machine coordinates: controller reboot or
-  // re-homing can shift the machine coordinate space, so the stored base
-  // can't be trusted anymore and must be measured again.
-  if((grbl_comm.GetState() == GrblComm::UNKNOWN) || (grbl_comm.GetState() == GrblComm::HOME))
+  // Base position is measured in machine coordinates: controller reboot,
+  // re-homing or alarm that can lose the position(sudden halt: hard limit,
+  // reset while moving, e-stop) can shift the machine coordinate space, so
+  // the stored base can't be trusted anymore and must be measured again.
+  // Other alarms(probe fail, soft limit) keep the position. Alarm without
+  // known code is taken as one that loses it.
+  uint8_t alarm = grbl_comm.GetAlarm();
+  bool position_lost = (alarm == GrblComm::Alarm_HardLimit) || (alarm == GrblComm::Alarm_AbortCycle) ||
+                       (alarm == GrblComm::Alarm_EStop) || (alarm == GrblComm::Alarm_Unknown);
+  if((grbl_comm.GetState() == GrblComm::UNKNOWN) || (grbl_comm.GetState() == GrblComm::HOME) || position_lost)
   {
+    // Window shows zero as before the first measurement
+    if(base_valid) dw_base.SetNumber(0);
     base_valid = false;
   }
 
@@ -1915,6 +1925,10 @@ Result ToolOffsetTab::TimerExpired(uint32_t interval)
     // No command sent yet - start probing
     if(cmd_id == 0u)
     {
+      // Z goes back here after probing. Taken now, not on the button press:
+      // ATC changes the tool before and moves Z, a longer tool touches higher
+      // and going back to the Z before the change could push it down.
+      z_position = grbl_comm.GetAxisMachinePosition(GrblComm::AXIS_Z);
       // Try to probe Z axis -1 meter at feed 100 mm/min
       result = grbl_comm.ProbeAxisTowardWorkpiece(GrblComm::AXIS_Z, grbl_comm.GetAxisPosition(GrblComm::AXIS_Z) - grbl_comm.ConvertMetricToUnits(1000000), grbl_comm.ConvertMetricFeedToUnitsX100(100u), cmd_id);
       // Check result
@@ -1951,8 +1965,11 @@ Result ToolOffsetTab::TimerExpired(uint32_t interval)
         // If we tried base - update base data window
         if(state == PROBE_BASE)
         {
-          // With tool table base is measured with the probe(zero offset) or any measured tool
-          dw_base.SetNumber(table_mode ? (probe_pos - grbl_comm.GetToolOffset(tool)) : probe_pos);
+          // Base is the position of a tool without length offset: the active
+          // offset is subtracted, whatever set it(tool table, G43.1 or the
+          // controller at startup). Nothing is sent: current tool and offset
+          // stay as they are, so the work coordinates don't change.
+          dw_base.SetNumber(probe_pos - grbl_comm.GetToolLengthOffset());
           // Base is measured and can be used for tool offset measurements
           base_valid = true;
         }
@@ -1960,25 +1977,40 @@ Result ToolOffsetTab::TimerExpired(uint32_t interval)
         {
           // Calculate difference between base and tool
           int32_t tool_diff = probe_pos - dw_base.GetNumber();
-          // Write it to the tool table or set tool offset directly
-          if(table_mode) result = grbl_comm.SetToolTableOffset(tool, tool_diff, id);
-          else           result = grbl_comm.SetToolLengthOffset(tool_diff);
+          // Write it to the tool table and apply offset of the measured tool
+          if(table_mode)
+          {
+            if(grbl_comm.SetToolTableOffset(tool, tool_diff, id).IsGood())
+            {
+              if(ApplyTool(tool, id).IsBad()) ShowToolChangeError();
+            }
+            else
+            {
+              ShowError("Can't write offset\nto the tool table:\nmachine isn't idle.");
+            }
+          }
+          // Or set tool offset directly
+          else if(grbl_comm.SetToolLengthOffset(tool_diff).IsBad())
+          {
+            ShowError("Can't set offset:\nmachine isn't idle.");
+          }
+          else
+          {
+            ; // Do nothing - MISRA rule
+          }
         }
         else
         {
           ; // Do nothing
         }
-        // With tool table offset of the measured tool is applied again
-        if(result.IsGood() && table_mode) result = ApplyTool(tool, id);
-        if(result.IsGood())
-        {
-          // Request offsets to update it on the display
-          grbl_comm.RequestOffsets();
-          // Move Z axis to the point before probing at feed 500 mm/min
-          grbl_comm.JogInMachineCoodinates(GrblComm::AXIS_Z, z_position, grbl_comm.ConvertMetricFeedToUnitsX100(500u));
-          // Done
-          StopProbing();
-        }
+        // Whatever was written: nothing moves, so no Stop. Z goes back up
+        // from the tool setter anyway.
+        // Request offsets to update it on the display
+        grbl_comm.RequestOffsets();
+        // Move Z axis to the point before probing at feed 500 mm/min
+        grbl_comm.JogInMachineCoodinates(GrblComm::AXIS_Z, z_position, grbl_comm.ConvertMetricFeedToUnitsX100(500u));
+        // Done
+        StopProbing();
       }
     }
     // Error check - if command was sent, but not accepted by controller TODO: do we need this?
@@ -2030,14 +2062,26 @@ Result ToolOffsetTab::ProcessCallback(const void* ptr)
         Decimal32 r = (d % 2) ? Decimal32(d * 5, scaler * 10u) : Decimal32(d / 2, scaler);
         result = grbl_comm.SetToolTableRadius(tool, r, id);
       }
-      // Offset: write it, apply it if the tool is current
+      // Offset: write it
       else
       {
         result = grbl_comm.SetToolTableOffset(tool, change_box.GetValue(), id);
-        if(result.IsGood() && (tool == grbl_comm.GetCurrentTool())) result = ApplyTool(tool, id);
       }
-      // Read the table back
-      if(result.IsGood()) grbl_comm.RequestOffsets();
+      // Value isn't written if the machine isn't idle - tell why
+      if(result.IsBad())
+      {
+        ShowError("Can't write\nthe tool table:\nmachine isn't idle.");
+      }
+      else
+      {
+        // Offset is applied if the tool is current
+        if((change_box.GetId() != CHANGE_DIAMETER) && (tool == grbl_comm.GetCurrentTool()))
+        {
+          if(ApplyTool(tool, id).IsBad()) ShowToolChangeError();
+        }
+        // Read the table back
+        grbl_comm.RequestOffsets();
+      }
     }
   }
   // We can start probing only in IDLE state and if probing isn't started yet
@@ -2050,10 +2094,8 @@ Result ToolOffsetTab::ProcessCallback(const void* ptr)
     // of the full machine Z coordinate of the tool setter.
     if((ptr == &get_offset_btn) && (base_valid == false))
     {
-      // Set Message Box parameters
-      msg_box.Setup("Error", table_mode ? "Measure BASE position\nwith probe or tool\nfrom the table first" : "Measure BASE position\nfirst");
-      // Show message box
-      msg_box.Show(10000u);
+      // Base can be measured with any tool: its active offset is subtracted
+      ShowError("Measure BASE position\nfirst");
     }
     // Tool offset window: enter offset of the selected tool
     else if((ptr == &dw_tool) && table_mode)
@@ -2088,13 +2130,16 @@ Result ToolOffsetTab::ProcessCallback(const void* ptr)
       {
         result = ApplyTool(tool, id);
         if(result.IsGood()) grbl_comm.RequestOffsets();
+        else                ShowToolChangeError();
+      }
+      // With ATC such tool can't be measured either: it isn't loaded
+      else if(grbl_comm.IsAtcPresent())
+      {
+        ShowError("Can't change tool:\nit has an offset on\nan axis other than Z.\nEnter its offset\nto clear it.");
       }
       else
       {
-        // Set Message Box parameters
-        msg_box.Setup("Error", "Can't select tool:\nit has an offset on\nan axis other than Z.\nMeasure or enter its\noffset to clear it.");
-        // Show message box
-        msg_box.Show(10000u);
+        ShowError("Can't select tool:\nit has an offset on\nan axis other than Z.\nMeasure or enter its\noffset to clear it.");
       }
     }
     // Deselect/unload tool button: no tool is current, offset is disabled
@@ -2102,33 +2147,58 @@ Result ToolOffsetTab::ProcessCallback(const void* ptr)
     {
       result = grbl_comm.DeselectTool(id);
       if(result.IsGood()) grbl_comm.RequestOffsets();
+      else                ShowToolChangeError();
     }
     // Check buttons
     else if((ptr == &get_base_btn) || (ptr == &get_offset_btn) || (ptr == &clear_offset_btn))
     {
-      // With tool table offset isn't cleared: probe position is in machine
-      // coordinates and the offset is applied again after measurement. ATC
-      // loads the selected tool first, without ATC it has to be in the spindle.
-      if(table_mode)
-      {
-        if(grbl_comm.IsAtcPresent() && (tool != grbl_comm.GetCurrentTool()))
-        {
-          result = grbl_comm.ChangeTool(tool, cmd_id);
-          tool_change = result.IsGood();
-        }
-      }
-      else
+      // Without tool table: clear button cancels tool length offset
+      if(ptr == &clear_offset_btn)
       {
         // Clear tool length offset
         result |= grbl_comm.ClearToolLengthOffset();
         // Request offsets to show it
         result |= grbl_comm.RequestOffsets();
       }
+      // Measurement doesn't clear the offset: probe position is in machine
+      // coordinates. ATC loads the tool to measure first, without ATC it has
+      // to be in the spindle. Base is measured with whatever tool is in the
+      // spindle: no tool change, tool and offset stay as they are.
+      else
+      {
+        if(ptr == &get_base_btn)
+        {
+          // Base is calculated with the active tool length offset: read it
+          // again. Its answer arrives before the probe command is sent.
+          result = grbl_comm.RequestOffsets();
+        }
+        else if(table_mode && grbl_comm.IsAtcPresent() && (tool != grbl_comm.GetCurrentTool()))
+        {
+          // Tool with an offset on an axis other than Z isn't loaded: that
+          // offset isn't shown anywhere. Entering the offset clears it.
+          if(grbl_comm.IsToolUsable(tool))
+          {
+            // Sequence waits for this command, so nothing is sent after it
+            result = grbl_comm.ChangeTool(tool, cmd_id);
+            tool_change = result.IsGood();
+            // ATC can be offline
+            if(result.IsBad()) ShowToolChangeError();
+          }
+          else
+          {
+            ShowError("Can't load tool:\nit has an offset on\nan axis other than Z.\nEnter its offset\nto clear it.");
+            // No measurement
+            result = Result::ERR_CANNOT_EXECUTE;
+          }
+        }
+        else
+        {
+          ; // Do nothing - MISRA rule
+        }
+      }
       // Set state for probing only if result is good for previous commands
       if(result.IsGood() && ((ptr == &get_base_btn) || (ptr == &get_offset_btn)))
       {
-        // Get current Z position to return Z axis back after probing
-        z_position = grbl_comm.GetAxisMachinePosition(GrblComm::AXIS_Z);
         // Set current state
         if(ptr == &get_base_btn) state = PROBE_BASE;
         else                     state = PROBE_TOOL;
@@ -2212,8 +2282,11 @@ void ToolOffsetTab::UpdateToolName()
     name_tool.SetString(name_tool_str, NumberOf(name_tool_str), "T%lu", tool);
     shown_tool = tool;
   }
-  // Green border if the selected tool is the current one
-  dw_tool.SetBorderColor((tool == grbl_comm.GetCurrentTool()) ? COLOR_GREEN : COLOR_BLUE);
+  // Green border if the selected tool is the current one, red if it can't be
+  // selected: it has an offset on an axis other than Z
+  if(tool == grbl_comm.GetCurrentTool())  dw_tool.SetBorderColor(COLOR_GREEN);
+  else if(!grbl_comm.IsToolUsable(tool))  dw_tool.SetBorderColor(COLOR_RED);
+  else                                    dw_tool.SetBorderColor(COLOR_BLUE);
 }
 
 // *****************************************************************************
@@ -2223,16 +2296,36 @@ Result ToolOffsetTab::ApplyTool(uint32_t t, uint32_t& id)
 {
   Result result = Result::RESULT_OK;
 
-  // Tool that isn't usable stays as it is. Without ATC tool without offset
-  // isn't made current, it is deselected instead. ATC changes it anyway.
+  // Tool that isn't usable stays as it is. Zero offset is a valid offset:
+  // G43 with it is the same as G49, and the tool is shown as current.
   if(grbl_comm.IsToolUsable(t))
   {
-    if(grbl_comm.IsToolOffsetValid(t) || grbl_comm.IsAtcPresent()) result = grbl_comm.ChangeTool(t, id);
-    else                                                           result = grbl_comm.DeselectTool(id);
+    result = grbl_comm.ChangeTool(t, id);
   }
 
   // Return result
   return result;
+}
+
+// *****************************************************************************
+// ***   Private: ShowError function   *****************************************
+// *****************************************************************************
+void ToolOffsetTab::ShowError(const char* text)
+{
+  // Set Message Box parameters
+  msg_box.Setup("Error", text);
+  // Show message box
+  msg_box.Show(10000u);
+}
+
+// *****************************************************************************
+// ***   Private: ShowToolChangeError function   *******************************
+// *****************************************************************************
+void ToolOffsetTab::ShowToolChangeError()
+{
+  // ChangeTool() refuses offline ATC, otherwise the machine isn't idle
+  if(grbl_comm.IsAtcPresent() && !grbl_comm.IsAtcOnline()) ShowError("Can't change tool:\nATC is offline.");
+  else                                                      ShowError("Can't change tool:\nmachine isn't idle.");
 }
 
 // *****************************************************************************

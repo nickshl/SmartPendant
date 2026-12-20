@@ -308,10 +308,10 @@ void tool_table_tests() {
   // Reported alone it doesn't change the number of tools
   parse("[TLO:1.000]");
   assert(comm.GetToolTableCount() == 3);
-  assert(comm.IsToolUsable(1) && comm.IsToolOffsetValid(1) && comm.GetToolOffset(1) == -12345);
-  // Zero Z: usable, offset isn't set
-  assert(comm.IsToolUsable(2) && !comm.IsToolOffsetValid(2) && comm.GetToolOffset(2) == 0);
-  assert(comm.IsToolOffsetValid(3) && comm.GetToolOffset(3) == 3000);
+  assert(comm.IsToolUsable(1) && comm.GetToolOffset(1) == -12345);
+  // Zero Z: usable, zero is a valid offset
+  assert(comm.IsToolUsable(2) && comm.GetToolOffset(2) == 0);
+  assert(comm.IsToolUsable(3) && comm.GetToolOffset(3) == 3000);
   // Out of range tools
   assert(!comm.IsToolInTable(0) && !comm.IsToolInTable(4) && !comm.IsToolInTable(33) && comm.GetToolOffset(4) == 0);
   assert(!comm.IsToolUsable(0) && !comm.IsToolUsable(4) && !comm.IsToolUsable(33));
@@ -334,18 +334,18 @@ void tool_table_tests() {
   assert(comm.GetToolTableCount() == 3);
   parse("[TLO:0.000]");
   assert(comm.GetToolTableCount() == 6);
-  assert(comm.IsToolOffsetValid(1) && comm.GetToolOffset(1) == -5500);
+  assert(comm.IsToolUsable(1) && comm.GetToolOffset(1) == -5500);
   // Not usable tools keep their Z for display
-  for(uint32_t tool : {2u, 3u, 5u}) assert(comm.IsToolInTable(tool) && !comm.IsToolUsable(tool) && !comm.IsToolOffsetValid(tool) && comm.GetToolOffset(tool) == 1000);
+  for(uint32_t tool : {2u, 3u, 5u}) assert(comm.IsToolInTable(tool) && !comm.IsToolUsable(tool) && comm.GetToolOffset(tool) == 1000);
   // Radius is kept and shown as diameter, the tool with it is usable
-  assert(comm.IsToolUsable(4) && comm.IsToolOffsetValid(4) && comm.GetToolOffset(4) == 1000 && comm.GetToolRadius(4) == Decimal32(500, 1000));
+  assert(comm.IsToolUsable(4) && comm.GetToolOffset(4) == 1000 && comm.GetToolRadius(4) == Decimal32(500, 1000));
   for(uint32_t tool : {1u, 2u, 3u, 5u, 6u}) assert(comm.GetToolRadius(tool) == Decimal32());
-  assert(comm.IsToolUsable(6) && comm.IsToolOffsetValid(6) && comm.GetToolOffset(6) == 1000);
+  assert(comm.IsToolUsable(6) && comm.GetToolOffset(6) == 1000);
   // Same tool again replaces its data, usable both ways
   parse("[T:2|0.000,0.000,2.000,0.000|0.000|6,0,0|]");
-  assert(comm.IsToolUsable(2) && comm.IsToolOffsetValid(2) && comm.GetToolOffset(2) == 2000);
+  assert(comm.IsToolUsable(2) && comm.GetToolOffset(2) == 2000);
   parse("[T:1|0.000,0.000,-5.500,0.000|0.100|6,0,0|]");
-  assert(comm.IsToolUsable(1) && comm.IsToolOffsetValid(1) && comm.GetToolOffset(1) == -5500 && comm.GetToolRadius(1) == Decimal32(100, 1000));
+  assert(comm.IsToolUsable(1) && comm.GetToolOffset(1) == -5500 && comm.GetToolRadius(1) == Decimal32(100, 1000));
   // Radius is kept as reported, with its decimals
   parse("[T:1|0.000,0.000,-5.500,0.000|1.5875|6,0,0|]");
   assert(comm.GetToolRadius(1) == Decimal32(15875, 10000));
@@ -399,12 +399,11 @@ void tool_table_tests() {
   comm.measurement_system = GrblComm::MEASUREMENT_SYSTEM_METRIC;
   assert(!comm.IsToolUsable(3));
   assert(comm.SetToolTableOffset(3, -12345, id).IsGood() && sent() == "G21G10L1P3X0Y0Z-12.345A0\r");
-  assert(comm.IsToolUsable(3) && comm.IsToolOffsetValid(3) && comm.GetToolRadius(3) == Decimal32(3000, 1000));
+  assert(comm.IsToolUsable(3) && comm.GetToolRadius(3) == Decimal32(3000, 1000));
   comm.number_of_axis = 3;
-  assert(!comm.IsToolOffsetValid(2));
   assert(comm.SetToolTableOffset(2, 1000, id).IsGood() && sent() == "G21G10L1P2X0Y0Z1.000\r");
   // Copy is updated at once, so the offset can be applied right after it
-  assert(comm.IsToolOffsetValid(2) && comm.GetToolOffset(2) == 1000);
+  assert(comm.IsToolUsable(2) && comm.GetToolOffset(2) == 1000);
   comm.number_of_axis = 6;
   assert(comm.SetToolTableOffset(2, 1000, id).IsGood() && sent() == "G21G10L1P2X0Y0Z1.000A0B0C0\r");
   // Radius: only R, with its own decimals, units in the same block. The
@@ -422,22 +421,23 @@ void tool_table_tests() {
   comm.measurement_system = GrblComm::MEASUREMENT_SYSTEM_METRIC;
   // Negative radius isn't a cutter
   assert(comm.SetToolTableRadius(2, Decimal32(-1, 1000), id) == Result::ERR_BAD_PARAMETER && comm.messages.empty());
-  // Without ATC tool is declared current. Offset that isn't set is never
-  // applied: zero Z, also tool with X set - it can be loaded to measure it.
+  // Without ATC tool is declared current, its offset is applied - also zero
+  // one. Tool with X set isn't usable: it is refused, nothing is sent.
   assert(comm.SetToolTableOffset(2, 0, id).IsGood());
   parse("[T:3|1.000,0.000,1.000,0.000,0.000,0.000|0.000]");
-  assert(!comm.IsToolUsable(3) && !comm.IsToolOffsetValid(3) && comm.GetToolOffset(3) == 1000);
+  assert(!comm.IsToolUsable(3) && comm.GetToolOffset(3) == 1000);
   comm.messages.clear();
   parse("[NEWOPT:ENUMS,RT+,HOME,TC,SED]");
   assert(!comm.IsAtcPresent() && !comm.IsAtcOnline());
   assert(comm.ChangeTool(1, id).IsGood() && sent() == "M61Q1G43H1\r");
-  assert(comm.ChangeTool(2, id).IsGood() && sent() == "M61Q2G49\r");
-  assert(comm.ChangeTool(3, id).IsGood() && sent() == "M61Q3G49\r");
+  assert(comm.ChangeTool(2, id).IsGood() && sent() == "M61Q2G43H2\r");
+  assert(comm.ChangeTool(3, id) == Result::ERR_BAD_PARAMETER && comm.messages.empty());
   // With ATC tool is changed, refused while ATC is offline
   parse("[NEWOPT:ENUMS,RT+,HOME,ATC=1,SED]");
   assert(comm.IsAtcPresent() && comm.IsAtcOnline());
   assert(comm.ChangeTool(1, id).IsGood() && sent() == "T1M6G43H1\r");
-  assert(comm.ChangeTool(2, id).IsGood() && sent() == "T2M6G49\r");
+  assert(comm.ChangeTool(2, id).IsGood() && sent() == "T2M6G43H2\r");
+  assert(comm.ChangeTool(3, id) == Result::ERR_BAD_PARAMETER && comm.messages.empty());
   // Current tool isn't changed, its offset is applied again - also when ATC
   // is offline
   parse("<Idle|MPos:0.000,0.000,0.000,0.000|FS:0,0|T:1>");
@@ -541,7 +541,124 @@ void machine_move_tests() {
   comm.grbl_state = GrblComm::RUN;
   assert(comm.MoveAxisInMachineCoodinates(GrblComm::AXIS_X, 0, 0u, id) == Result::ERR_CANNOT_EXECUTE && comm.messages.empty());
   assert(comm.ProbeAxisAwayFromWorkpiece(GrblComm::AXIS_X, 0, 100u, id, false) == Result::ERR_CANNOT_EXECUTE && comm.messages.empty());
+  // Tool length offset: of all axes, or a single value for the tool length
+  // axis(grblHAL with TOOL_LENGTH_OFFSET_AXIS, Grbl) - it is Z
+  comm.measurement_system = GrblComm::MEASUREMENT_SYSTEM_METRIC;
+  parse("[TLO:0.000,0.000,1.500,0.000]");
+  assert(comm.GetToolLengthOffset() == 1500);
+  parse("[TLO:-2.250]");
+  assert(comm.GetToolLengthOffset() == -2250);
+  // Only the value list counts: comma after it doesn't make it all axes
+  parse("[TLO:-1.000]x,y");
+  assert(comm.GetToolLengthOffset() == -1000);
+  // Machine without Z axis: single value is the first axis
+  comm.number_of_axis = 2;
+  parse("[TLO:3.000]");
+  assert(comm.grbl_tool_length_offset[GrblComm::AXIS_X] == Decimal32(3000, 1000) && comm.GetToolLengthOffset() == -1000);
+  comm.number_of_axis = 4;
   std::cout << "Machine coordinate move tests passed\n";
+}
+
+// Alarm code: Alarm_None without alarm, the code from "ALARM:N" line or from
+// the status report("Alarm:N"), Alarm_Unknown if alarm has no known code
+void alarm_tests() {
+  GrblComm comm;
+  FakeUart raw;
+  setup(comm, raw);
+  comm.number_of_axis = 3;
+  auto parse = [&](const std::string& line) { raw.line(line + "\n"); comm.PollSerial(); };
+  const std::string pos = "|MPos:0.000,0.000,0.000|FS:0,0>";
+
+  parse("<Idle" + pos);
+  assert(comm.GetState() == GrblComm::IDLE && comm.GetAlarm() == GrblComm::Alarm_None);
+  // Line comes first, report without code keeps it
+  parse("ALARM:1");
+  assert(comm.GetAlarm() == GrblComm::Alarm_HardLimit);
+  parse("<Alarm" + pos);
+  assert(comm.GetState() == GrblComm::ALARM && comm.GetAlarm() == GrblComm::Alarm_HardLimit);
+  // Code in the report is the latest one: new alarm while in alarm
+  parse("<Alarm:10" + pos);
+  assert(comm.GetAlarm() == GrblComm::Alarm_EStop);
+  parse("<Alarm" + pos);
+  assert(comm.GetAlarm() == GrblComm::Alarm_EStop);
+  // Leaving alarm clears it
+  parse("<Idle" + pos);
+  assert(comm.GetAlarm() == GrblComm::Alarm_None);
+  // Alarm without code anywhere(line was missed, short reports only)
+  parse("<Alarm" + pos);
+  assert(comm.GetAlarm() == GrblComm::Alarm_Unknown);
+  // Full report brings the code, later short reports keep it
+  parse("<Alarm:5" + pos);
+  assert(comm.GetAlarm() == GrblComm::Alarm_ProbeFailContact);
+  parse("<Alarm" + pos);
+  assert(comm.GetAlarm() == GrblComm::Alarm_ProbeFailContact);
+  parse("<Idle" + pos);
+  // New codes are known, codes beyond them aren't
+  parse("ALARM:22");
+  assert(comm.GetAlarm() == GrblComm::Alarm_BufferOverflow);
+  parse("<Alarm:23" + pos);
+  assert(comm.GetAlarm() == GrblComm::Alarm_Unknown);
+  parse("<Idle" + pos);
+  parse("ALARM:0");
+  assert(comm.GetAlarm() == GrblComm::Alarm_Unknown);
+  parse("<Alarm" + pos);
+  assert(comm.GetAlarm() == GrblComm::Alarm_Unknown);
+  std::cout << "Alarm tests passed\n";
+}
+
+// Error codes: controller codes are 8 bit, pendant's internal codes are from
+// 0x100 and can't collide with them
+void status_code_tests() {
+  GrblComm comm;
+  FakeUart raw;
+  setup(comm, raw);
+  auto parse = [&](const std::string& line) { raw.line(line + "\n"); comm.PollSerial(); };
+  // Answer to the command in flight
+  auto answer = [&](const std::string& line) { comm.send_id = 1u; comm.respond_pending = true; parse(line); };
+
+  // grblHAL codes above 83 are errors of the command, not pendant's states
+  answer("error:85");
+  assert(comm.GetCmdResult(1u) == GrblComm::Status_FsFormatFailed);
+  assert(comm.GetCmdResult(1u) != GrblComm::Status_Cmd_Not_Executed_Yet);
+  answer("error:84");
+  assert(comm.GetCmdResult(1u) == GrblComm::Status_FileOpenFailed);
+  answer("error:93");
+  assert(comm.GetCmdResult(1u) == GrblComm::Status_GCodeBadComment);
+  answer("error:253");
+  assert(comm.GetCmdResult(1u) == GrblComm::Status_UserException);
+  // Corrupted code: never an internal code, never OK
+  answer("error:300");
+  assert(comm.GetCmdResult(1u) == GrblComm::Status_Unhandled);
+  answer("error:256");
+  assert(comm.GetCmdResult(1u) == GrblComm::Status_Unhandled);
+  answer("error:0");
+  assert(comm.GetCmdResult(1u) == GrblComm::Status_Unhandled);
+  answer("error:x");
+  assert(comm.GetCmdResult(1u) == GrblComm::Status_Unhandled);
+
+  // Names
+  assert(std::string(comm.GetStatusName(GrblComm::Status_OK)) == "OK");
+  assert(std::string(comm.GetStatusName(GrblComm::Status_GCodeCoordSystemLocked)) == "GCode Coord System Locked");
+  assert(std::string(comm.GetStatusName(GrblComm::Status_AuxiliaryPortUnavailable)) == "Auxiliary Port Unavailable");
+  assert(std::string(comm.GetStatusName(GrblComm::Status_SDNotMounted)) == "SD Not Mounted");
+  assert(std::string(comm.GetStatusName(GrblComm::Status_FsReadOnly)) == "Fs Read Only");
+  assert(std::string(comm.GetStatusName(GrblComm::Status_BTInitError)) == "BT Init Error");
+  assert(std::string(comm.GetStatusName(GrblComm::Status_FlowControlOutOfMemory)) == "Flow Control Out Of Memory");
+  assert(std::string(comm.GetStatusName(GrblComm::Status_FsFormatFailed)) == "Fs Format Failed");
+  assert(std::string(comm.GetStatusName(GrblComm::Status_GCodeBadComment)) == "GCode Bad Comment");
+  assert(std::string(comm.GetStatusName(GrblComm::Status_UserException)) == "User Exception");
+  assert(std::string(comm.GetStatusName(GrblComm::Status_Next_Cmd_Executed)) == "Next Cmd Executed");
+  assert(std::string(comm.GetStatusName(GrblComm::Status_Cmd_Not_Executed_Yet)) == "Cmd Not Executed Yet");
+  assert(std::string(comm.GetStatusName(GrblComm::Status_Comm_Error)) == "Comm Error");
+  assert(std::string(comm.GetStatusName(GrblComm::Status_Unhandled)) == "Unhandled");
+  // Codes grblHAL doesn't use
+  assert(std::string(comm.GetStatusName((GrblComm::status_t)59)) == "Unknown");
+  assert(std::string(comm.GetStatusName((GrblComm::status_t)68)) == "Unknown");
+  assert(std::string(comm.GetStatusName((GrblComm::status_t)200)) == "Unknown");
+  // Alarm names match the codes
+  assert(std::string(GrblComm::grbl_alarm_str[GrblComm::Alarm_HomingFail]) == "Homing Fail");
+  assert(std::string(GrblComm::grbl_alarm_str[GrblComm::Alarm_BufferOverflow]) == "Buffer Overflow");
+  std::cout << "Status code tests passed\n";
 }
 
 void sender_tests() {
@@ -2034,4 +2151,4 @@ void decimal_tests() {
   std::cout << "Decimal32 parsing and fixed point tests passed\n";
 }
 
-int main() { comm_tests(); status_after_cmd_tests(); probe_tests(); status_fields_tests(); host_command_tests(); tool_table_tests(); machine_move_tests(); decimal_tests(); sender_tests(); line_number_tests(); tool_change_tests(); interpreter_tests(); interpreter_fuzz(); }
+int main() { comm_tests(); status_after_cmd_tests(); probe_tests(); status_fields_tests(); host_command_tests(); tool_table_tests(); machine_move_tests(); alarm_tests(); status_code_tests(); decimal_tests(); sender_tests(); line_number_tests(); tool_change_tests(); interpreter_tests(); interpreter_fuzz(); }

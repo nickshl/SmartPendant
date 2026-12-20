@@ -462,13 +462,30 @@ const char* const GrblComm::GetStateName(state_t state)
 // *****************************************************************************
 const char* const GrblComm::GetStatusName(status_t status)
 {
-  // Prevent out of boundaries
-  if(status >= Status_Status_Cnt)
+  // Unknown by default: codes grblHAL doesn't use
+  const char* name = "Unknown";
+
+  // Controller codes from the table, unused ones in it are empty
+  if(status < Status_Code_Cnt)
   {
-    status = Status_Status_Cnt;
+    if(grbl_status_str[status][0] != '\0') name = grbl_status_str[status];
   }
+  // Codes outside of the table
+  else
+  {
+    switch(status)
+    {
+      case Status_UserException:        name = "User Exception";       break;
+      case Status_Next_Cmd_Executed:    name = "Next Cmd Executed";    break;
+      case Status_Cmd_Not_Executed_Yet: name = "Cmd Not Executed Yet"; break;
+      case Status_Comm_Error:           name = "Comm Error";           break;
+      case Status_Unhandled:            name = "Unhandled";            break;
+      default:                                                         break;
+    }
+  }
+
   // Return result
-  return grbl_status_str[status];
+  return name;
 }
 
 // *****************************************************************************
@@ -1288,7 +1305,9 @@ Result GrblComm::ChangeTool(uint32_t tool, uint32_t &id)
 {
   Result result = Result::ERR_BAD_PARAMETER;
 
-  if((tool == 0u) || IsToolInTable(tool))
+  // Tool with an offset on an axis other than Z isn't changed: G43 would
+  // apply that offset, which isn't shown anywhere
+  if((tool == 0u) || IsToolUsable(tool))
   {
     // Possible only in Idle state and if ATC can change the tool
     if(IsInControl() && (grbl_state == IDLE) && (IsAtcOnline() || !IsAtcPresent() || (tool == grbl_tool)))
@@ -1296,9 +1315,10 @@ Result GrblComm::ChangeTool(uint32_t tool, uint32_t &id)
       TaskQueueMsg msg;
       // Set ID for command
       msg.id = GetNextId();
-      // Offset command: offset that isn't set is never applied
+      // Offset command: tool offset is applied, also zero one. No tool -
+      // offset is disabled.
       char offset_str[16u] = "G49";
-      if(IsToolOffsetValid(tool)) snprintf(offset_str, NumberOf(offset_str), "G43H%lu", tool);
+      if(tool != 0u) snprintf(offset_str, NumberOf(offset_str), "G43H%lu", tool);
       // Create command: current tool isn't changed again, only its offset is applied
       if(IsAtcPresent() && (tool != grbl_tool)) snprintf((char*)msg.cmd, NumberOf(msg.cmd), "T%luM6%s\r", tool, offset_str);
       else                                      snprintf((char*)msg.cmd, NumberOf(msg.cmd), "M61Q%lu%s\r", tool, offset_str);
@@ -2078,10 +2098,33 @@ void GrblComm::ParseData(void)
         grbl_changed.state = true;
 //        if(!(grbl_state == ALARM || grbl_state == TOOL) && grbl_message[0] != '\0') grblClearMessage();
       }
-      if(grbl_alarm && grbl_state != ALARM)
+      // Alarm code is always the right one for the state
+      if(grbl_state == ALARM)
       {
-        grbl_alarm = 0u;
+        // Code in the report("Alarm:N": full report or $10 alarm substate
+        // option) is the latest one. Report without it keeps the code from
+        // "ALARM:N" line, without that line it isn't known.
+        if(grbl_substate != 0u)
+        {
+          grbl_alarm = ToAlarmCode(grbl_substate);
+        }
+        else if(grbl_alarm == Alarm_None)
+        {
+          grbl_alarm = Alarm_Unknown;
+        }
+        else
+        {
+          ; // Keep the code - MISRA rule
+        }
+      }
+      else if(grbl_alarm != Alarm_None)
+      {
+        grbl_alarm = Alarm_None;
         grbl_changed.alarm = false;
+      }
+      else
+      {
+        ; // Do nothing - MISRA rule
       }
       line = next;
     }
@@ -2233,8 +2276,21 @@ void GrblComm::ParseData(void)
     }
     else if(!strncmp(&line[1], "TLO:", 4))
     {
-      // Tool Length Offset
-      grbl_changed.tlo = ParseAxisData(line + 1 + 4, grbl_tool_length_offset);
+      char* tlo = line + 1 + 4;
+      // All axes if comma is found before the end of the value list
+      bool all_axes = (tlo[strcspn(tlo, ",]")] == ',');
+      // Tool Length Offset: of all axes, or a single value for the tool
+      // length axis(grblHAL built with TOOL_LENGTH_OFFSET_AXIS, Grbl), which
+      // is Z. Without Z axis it is parsed as all axes: single value is the
+      // first one.
+      if(!all_axes && (number_of_axis > AXIS_Z))
+      {
+        grbl_changed.tlo = ParseDecimal(grbl_tool_length_offset[AXIS_Z], tlo);
+      }
+      else
+      {
+        grbl_changed.tlo = ParseAxisData(tlo, grbl_tool_length_offset);
+      }
       // It follows the tool table in "$#": publish number of tools
       tool_table_cnt = tool_table_rx_cnt;
     }
@@ -2296,13 +2352,18 @@ void GrblComm::ParseData(void)
   {
     // Save cmd response timestamp - error is a command response too
     cmd_rx_timestamp = RtosTick::GetTimeMs();
-    grbl_status = (status_t)atoi(line + 6);
+    // Controller codes are 8 bit: anything else(corrupted line) must not
+    // become a pendant's internal code. Zero(or no number) isn't an error
+    // code either - it must not read as OK.
+    uint32_t code = strtoul(line + 6, nullptr, 10);
+    grbl_status = ((code != 0u) && (code <= 0xFFu)) ? (status_t)code : Status_Unhandled;
     grbl_changed.error = true;
     respond_pending = false;
   }
   else if(!strncmp(line, "ALARM:", 6))
   {
-    grbl_alarm = (uint8_t)atoi(line + 6);
+    // Sent once when alarm is raised. State becomes ALARM with the next report.
+    grbl_alarm = ToAlarmCode(strtoul(line + 6, nullptr, 10));
     grbl_changed.alarm = true;
   }
   else if(!strncmp(line, "Grbl", 4)) // Welcome banner: "Grbl X.Xx [...]" or "GrblHAL X.Xx [...]"
