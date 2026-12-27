@@ -1,54 +1,46 @@
 # SmartPendant
 
-Firmware for the SmartPendant for grblHAL project.
+A touchscreen pendant with a handwheel for **grblHAL** CNC machines. Jog, probe, run programs from an SD card and generate G-code from scripts with your own parameters, all at the machine and without a PC.
 
-![Image](https://github.com/Devtronic-US/SmartPendant/raw/main/Media/Devtronic_SmartPendant_Case.png "Devtronic SmartPendant Case")
+**[Buy assembled (US)](https://devtronic.square.site/)** · **[Build your own](https://github.com/Devtronic-US/SmartPendant)** · **[Firmware releases](https://github.com/nickshl/SmartPendant/releases/latest)** · **[Support the project](#support-the-project)**
 
-## Software
+![Image](https://github.com/Devtronic-US/SmartPendant/raw/main/Media/Devtronic_SmartPendant_1.png "Devtronic SmartPendant")
 
-To clone the project:
+This repository holds the **firmware**. PCB files, BOM, schematic and the 3D printed case are in [Devtronic-US/SmartPendant](https://github.com/Devtronic-US/SmartPendant). The matching controller board is [Devtronic CNC Controller](https://github.com/Devtronic-US/CNC-Controller).
 
-```
-git clone --recurse-submodules https://github.com/nickshl/SmartPendant.git
-```
+## What it does
 
-`DevCore` is a git submodule. After pulling changes into an existing clone, update it as well:
+* **Probing:** center finder, edge finder and tool length offset, with a precise mode that measures twice with the probe turned 180 degrees, so a bent or misaligned stylus doesn't matter.
+* **Programs from the SD card:** a program that fits in memory is loaded, a bigger one is streamed line by line, and the screen follows the line being executed.
+* **G-code from scripts:** facing, drilling, enlarging, thread milling, turning, grooving, threading and your own scripts. Pick a script, enter its parameters on the touchscreen and run the program it generates. See the [Scripts](Scripts) folder.
+* **Jogging and overrides:** handwheel jog with selectable step, feed and spindle overrides, power feed and a virtual rotary table.
+* **Tool table and tool change:** select tools, measure and enter offsets and diameters, and run programs with `M6`.
+* **Mill and lathe:** the screens follow the controller's mode of operation.
 
-```
-git submodule update --init --recursive
-```
+## Compatibility
 
-### Building using the IDE
+* Controller running latest GrblHAL
 
-Import the project into [STM32CubeIDE](https://www.st.com/en/development-tools/stm32cubeide.html). Set Build configuration (Release/Debug) and build.
+* Available UART port, or USB connection to a host program on a PC that speaks GrblHAL protocol(`Transport` setting: `USB`)
 
-You can then download the firmware with [STM32CubeProg](https://www.st.com/en/development-tools/stm32cubeprog.html).
+* Controller's UART port should be configured in "MPG & DRO mode"
 
-### Building from the command line
+Detailed instructions how to check compatibility are [available here.](https://www.youtube.com/watch?v=ToWwejkP6e4)
 
-Prerequisites:
+## Videos
 
-* gcc C/C++ compiler (arm-none-eabi-gcc)
-* CMake (version 4.0.0 or newer)
-
-Run CMake:
-
-```
-mkdir build
-cd build
-cmake -DCMAKE_TOOLCHAIN_FILE=./cmake/arm_none_eabi_gcc.cmake -DCMAKE_BUILD_TYPE=Debug ..
-```
-Now you can build the project using `make`.
-
-### Host tests
-
-Parts of the firmware(script interpreter, grblHAL communication, program sender, settings storage) can be built and tested on a PC with Python 3 and a C++17 compiler: `python3 Tests/host/run.py`. See [Tests/host/README.md](Tests/host/README.md) for what each test covers.
+* [SmartPendant - a way to control grblHAL based CNC machine without PC](https://youtu.be/z-IoQAUr2qA): what the pendant does
+* [SmartPendant: new functions](https://youtu.be/iK3OrMbO5j4)
+* [SmartPendant for grblHAL - now with scripts to generate gcode!](https://youtu.be/3LJ1njGXP9w)
+* [How to measure precisely even if the probe isn't aligned](https://youtu.be/y3aCUWN57pM)
+* [SmartPendant: is it compatible with my controller? How can I check?](https://youtu.be/ToWwejkP6e4)
+* [SmartPendant kit: assembly instructions](https://youtu.be/WytGEaL6THc) ([in Russian](https://youtu.be/hrBeEUsN1O0))
 
 ## Hardware
 
 ### Purchase
 
-Fully assembled custom board is available here (US only): https://devtronic.square.site/
+Fully assembled pendant is available here (US only): https://devtronic.square.site/
 
 ### Using ordered PCB from PCB manufacturer
 
@@ -64,22 +56,14 @@ To make this project yourself, you will need three essential parts:
 
 * [60 mm 6 pin 100 PPR handwheel](https://s.click.aliexpress.com/e/_DCFuJHr)
 
-This handwheel also works with 3.3V. The STM321F411 pins that the handwheel is connected to are 5V tolerant, so it can be powered from 5V.
-Note that pendant itself needs 5v power supply, it won't work with 3v.
+This handwheel also works with 3.3V, even though its listing specifies 5V only. The STM32F411 pins that the handwheel is connected to are 5V tolerant, so it can be powered from 5V too.
+Note that the pendant itself needs a 5V power supply, it won't work from 3.3V.
 
 ### Case
 
+![Image](https://github.com/Devtronic-US/SmartPendant/raw/main/Media/Devtronic_SmartPendant_Case.png "Devtronic SmartPendant Case")
+
 * [3D printed Case](https://github.com/Devtronic-US/SmartPendant/)
-
-## Compatibility
-
-* Controller running latest GrblHAL
-
-* Available UART port, or USB connection to a host program on a PC that speaks GrblHAL protocol(`Transport` setting: `USB`)
-
-* Controller's UART port should be configured in "MPG & DRO mode"
-
-Detailed instructions how to check compatibility are [available here.](https://www.youtube.com/watch?v=ToWwejkP6e4)
 
 ## GRBLHAL Configuration recommendations
 
@@ -100,11 +84,6 @@ A program with `M6` pauses at the tool change, the controller state is `Tool`. C
 * `$341=3` - for tools without repeatable length(e.g. R8). Z goes up on `M6`, after cycle start the controller measures the tool on the tool setter(G59.3 position) and returns. X, Y and Z have to be homed. **Homing clears the length reference: the first measurement after homing becomes the reference, not an offset. Measure the tool work Z was set with first**(e.g. an `M6` for it at the start of the program), otherwise Z is wrong for every following tool.
 
 * `$341=1` and `$341=2` aren't recommended: cycle start is blocked until `$TPW` is executed, and the pendant can't send it during a program.
-
-## Debugging
-
-You can uncomment `#define SEND_DATA_TO_USB` line in `Application/GrblComm.h` file, recompile firmware. 
-With that controller mirrors all GRBL communication protocol to USB-based com port.
 
 ## Probing
 
@@ -141,7 +120,6 @@ If the controller has a tool table, the tab works with it. The top window shows 
 
 A tool with zero offset is never applied. A tool with X or Y offset set in the table can't be selected from the pendant until its offset is measured or entered here, which clears them. The radius doesn't matter.
 
-
 ## Schematic
 
 Schematic vesion 1.3(and later versions, only layout slightly changed):
@@ -173,6 +151,61 @@ This error appears because STM32 bootloader uses internal RC oscillator to measu
 **Not relevant anymore:** if flashing is successful, but firmware isn't work, check STM32CubeProgrammer log. If it says "sector 0000 does not exist" erasing operation wasn't successful and new firmware "merged"(write operation can only flip bits from 1 to 0) with old one. To fix this issue, press "eraser" button in bottom right corner and click "Ok" button in pop up window. After erasing is finished "Device memory" should show only FFFFFFFF. Flash new firmware after that. 
 
 Starting from version **0.027.0** if firmware detects that top edge (MPG or KEY on BlackPill) button is pressed, it calibrates internal RC oscillator and makes jump to bootloader, which should mitigate problem described above.
+
+# Building the firmware
+
+To clone the project:
+
+```
+git clone --recurse-submodules https://github.com/nickshl/SmartPendant.git
+```
+
+`DevCore` is a git submodule. After pulling changes into an existing clone, update it as well:
+
+```
+git submodule update --init --recursive
+```
+
+## Building using the IDE
+
+Import the project into [STM32CubeIDE](https://www.st.com/en/development-tools/stm32cubeide.html). Set Build configuration (Release/Debug) and build.
+
+You can then download the firmware with [STM32CubeProg](https://www.st.com/en/development-tools/stm32cubeprog.html).
+
+## Building from the command line
+
+Prerequisites:
+
+* gcc C/C++ compiler (arm-none-eabi-gcc)
+* CMake (version 4.0.0 or newer)
+
+Run CMake:
+
+```
+mkdir build
+cd build
+cmake -DCMAKE_TOOLCHAIN_FILE=./cmake/arm_none_eabi_gcc.cmake -DCMAKE_BUILD_TYPE=Debug ..
+```
+Now you can build the project using `make`.
+
+## Host tests
+
+Parts of the firmware(script interpreter, grblHAL communication, program sender, settings storage) can be built and tested on a PC with Python 3 and a C++17 compiler: `python3 Tests/host/run.py`. See [Tests/host/README.md](Tests/host/README.md) for what each test covers.
+
+## Debugging
+
+You can uncomment `#define SEND_DATA_TO_USB` line in `Application/GrblComm.h` file, recompile firmware. 
+With that controller mirrors all GRBL communication protocol to USB-based com port.
+
+# Support the project
+
+SmartPendant is free and open source. If it saves you time at your machine, you can support its development:
+
+* [GitHub Sponsors](https://github.com/sponsors/nickshl) (GitHub takes no fee)
+* [Buy Me a Coffee](https://www.buymeacoffee.com/nickshl)
+* [PayPal](https://paypal.me/nickshl)
+
+Photos of your machine with the pendant are welcome too: open an [Issue](https://github.com/nickshl/SmartPendant/issues) or tag the project when you post them.
 
 # License
 
