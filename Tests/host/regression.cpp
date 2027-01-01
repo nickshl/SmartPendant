@@ -559,6 +559,51 @@ void machine_move_tests() {
   std::cout << "Machine coordinate move tests passed\n";
 }
 
+// Realtime command characters in a command are replaced: controller would act
+// on them even inside a comment
+void realtime_filter_tests() {
+  GrblComm comm;
+  FakeUart raw;
+  setup(comm, raw);
+  comm.number_of_axis = 3;
+  raw.line("<Idle|MPos:0.000,0.000,0.000|FS:0,0>\n");
+  comm.PollSerial();
+  assert(comm.GetState() == GrblComm::IDLE);
+  auto send = [&](const std::string& cmd) {
+    comm.messages.clear();
+    uint32_t id = 0u;
+    assert(comm.SendCmd(cmd.c_str(), id).IsGood() && id != 0u && comm.messages.size() == 1u);
+    std::string sent((const char*)comm.messages.back().data() + sizeof(uint32_t));
+    return sent.substr(0, sent.find('\0'));
+  };
+  // Legacy realtime commands: feed hold, cycle start, status report
+  assert(send("N10G0X10(Check!)\r") == "N10G0X10(Check_)\r");
+  assert(send("G0X1(~?)\r") == "G0X1(__)\r");
+  // Outside comment it isn't g-code anyway: controller answers error
+  assert(send("G0X10!\r") == "G0X10_\r");
+  // Bytes 0x80 and above: each one is '_'. Text in UTF-8: 0x9F soft e-stop,
+  // 0x81 cycle start, 0xA0 flood coolant toggle.
+  assert(send("(\xD0\x9F\xD0\xBE 6\xD0\xBC)\r") == "(____ 6__)\r");
+  assert(send("(\xD1\x81\xD0\xA0)\r") == "(____)\r");
+  assert(send("(90\xB0 \xFF)\r") == "(90_ _)\r");
+  assert(send("G0\x85\x85X1\r") == "G0__X1\r");
+  // Control characters: reset, stop, exit, DEL. Tab is space.
+  assert(send("G0\x18X1\x19\x03\x7F\r") == "G0_X1___\r");
+  assert(send("G0\tX1\r") == "G0 X1\r");
+  // Line ends stay, ordinary text stays
+  assert(send("$J=G91X1F100\r\n") == "$J=G91X1F100\r\n");
+  assert(send("(MSG, Tool 2: 6mm [flat] #5 = 1.5*2)\r") == "(MSG, Tool 2: 6mm [flat] #5 = 1.5*2)\r");
+  // Longest command still fits, a longer one is refused
+  std::string longest(127u, 'G');
+  assert(send(longest) == longest);
+  std::string high(127u, '\xD0');
+  assert(send(high) == std::string(127u, '_'));
+  uint32_t id = 0u;
+  comm.messages.clear();
+  assert(!comm.SendCmd(std::string(128u, 'G').c_str(), id).IsGood() && comm.messages.empty());
+  std::cout << "Realtime filter tests passed\n";
+}
+
 // Alarm code: Alarm_None without alarm, the code from "ALARM:N" line or from
 // the status report("Alarm:N"), Alarm_Unknown if alarm has no known code
 void alarm_tests() {
@@ -2151,4 +2196,4 @@ void decimal_tests() {
   std::cout << "Decimal32 parsing and fixed point tests passed\n";
 }
 
-int main() { comm_tests(); status_after_cmd_tests(); probe_tests(); status_fields_tests(); host_command_tests(); tool_table_tests(); machine_move_tests(); alarm_tests(); status_code_tests(); decimal_tests(); sender_tests(); line_number_tests(); tool_change_tests(); interpreter_tests(); interpreter_fuzz(); }
+int main() { comm_tests(); status_after_cmd_tests(); probe_tests(); status_fields_tests(); host_command_tests(); tool_table_tests(); machine_move_tests(); realtime_filter_tests(); alarm_tests(); status_code_tests(); decimal_tests(); sender_tests(); line_number_tests(); tool_change_tests(); interpreter_tests(); interpreter_fuzz(); }

@@ -840,6 +840,8 @@ class GrblComm : public AppTask
     // *************************************************************************
     // ***   Public: SendCmd   *************************************************
     // *************************************************************************
+    // * Characters controller takes as realtime commands('!', '~', '?', control
+    // * characters, bytes 0x80 and above) are sent as '_', tab as space.
     Result SendCmd(const char* cmd, uint32_t &id);
 
     // *************************************************************************

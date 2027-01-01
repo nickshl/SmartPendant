@@ -751,7 +751,8 @@ bool ProgramSender::BuildCommand(const char* line, uint32_t number, char* cmd, u
     bool parentheses = false;
     // Copy line without ';' comment: controller only cuts it off. Comments in
     // parentheses stay: controller handles them - (MSG,...) is shown to the
-    // operator, plugins can act on others.
+    // operator, plugins can act on others. Realtime command characters in them
+    // are replaced by GrblComm::SendCmd().
     for(; (*line != '\0') && (*line != '\n') && (*line != '\r') && (n < size - 2u); line++)
     {
       // Comment till the end of line, but ';' inside parentheses is a text

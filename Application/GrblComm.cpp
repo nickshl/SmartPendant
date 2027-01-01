@@ -708,11 +708,29 @@ Result GrblComm::SendCmd(const char* cmd, uint32_t &id)
 
     // Set ID for command
     msg.id = GetNextId();
+    // Controller picks realtime commands out of the stream wherever they are,
+    // comments included: '!', '~', '?' with legacy realtime commands on($39,
+    // default), control characters and bytes 0x80 and above(text in UTF-8 or
+    // other codepage) always. Text of a comment can't stop or e-stop the
+    // machine: those bytes are replaced with '_', tab with space. Outside
+    // comments they aren't g-code: controller answers error.
     // Cycle to copy command
     for(uint32_t i = 0u; i < NumberOf(msg.cmd); i++)
     {
+      uint8_t c = (uint8_t)cmd[i];
       // Copy one byte
-      msg.cmd[i] = cmd[i];
+      if(c == '\t')
+      {
+        msg.cmd[i] = ' ';
+      }
+      else if((c >= 0x7Fu) || (c == '!') || (c == '~') || (c == '?') || ((c < ' ') && (c != '\0') && (c != '\r') && (c != '\n')))
+      {
+        msg.cmd[i] = '_';
+      }
+      else
+      {
+        msg.cmd[i] = c;
+      }
       // Check if it is null-terminator
       if(msg.cmd[i] == '\0')
       {
